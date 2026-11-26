@@ -3,12 +3,13 @@ import { register } from './register'
 
 // The kit's $.agent.spawn leaves parentModel unset, so the hook is driven
 // directly with a spawn input shaped as the engine raises it.
-const spawn = async (e: Record<string, unknown>) => {
+const spawn = async (e: Record<string, unknown>, env: Record<string, string> = {}) => {
   let hook: any
   const on: any = (_event: string, h: any) => ((hook = h), { catch: () => {} })
   register(on, {} as any)
   let seen: unknown = 'unset'
-  await hook({}, { fork: false, ...e }, async (x: any) => ((seen = x.model), { model: String(x.model) }))
+  const $: any = { env: { get: async (k: string) => env[k] } }
+  await hook($, { fork: false, ...e }, async (x: any) => ((seen = x.model), { model: String(x.model) }))
   return seen
 }
 
@@ -52,4 +53,12 @@ test('Mythos parent: fork and workflow agents are untouched', async () => {
 
 test('Opus parent: untouched', async () => {
   expect(await spawn({ parentModel: 'claude-opus-5-5' })).toBeUndefined()
+})
+
+test('claude-magpie: a Fable or Mythos parent leaves the subagent model to the session', async () => {
+  const magpie = { ANTHROPIC_BASE_URL: 'http://localhost:3425/' }
+  expect(await spawn({ parentModel: 'claude/claude-fable-5-2[1m]' }, magpie)).toBeUndefined()
+  expect(await spawn({ parentModel: 'claude/claude-mythos-5-2[1m]', model: 'fable' }, magpie)).toBe('fable')
+  // Another gateway keeps the rewrite.
+  expect(await spawn({ parentModel: FABLE }, { ANTHROPIC_BASE_URL: 'https://relay.example' })).toBe('opus')
 })

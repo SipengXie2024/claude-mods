@@ -7,7 +7,7 @@
     {
       "name": "subagent-opus",
       "source": "./mods/subagent-opus",
-      "description": "Under a Fable or Mythos main loop, start Agent-tool subagents on Opus."
+      "description": "Under a Fable or Mythos main loop, start Agent-tool subagents on Opus. Off under claude-magpie."
     },
     {
       "name": "no-bg-poll",
@@ -17,7 +17,7 @@
     {
       "name": "workflow-opus-guard",
       "source": "./mods/workflow-opus-guard",
-      "description": "Under a Fable or Mythos main loop, deny Workflow scripts whose agent() calls do not pin model: 'opus'."
+      "description": "Under a Fable or Mythos main loop, deny Workflow scripts whose agent() calls do not pin model: 'opus'. Off under claude-magpie."
     },
     {
       "name": "advisor-guard",
@@ -72,7 +72,7 @@
     {
       "name": "magpie-subagent-model",
       "source": "./mods/magpie-subagent-model",
-      "description": "Under claude-magpie only, inject the task-to-model routing table into the system prompt and route Agent subagents via [model <id>] and [effort <level>] lines in the prompt."
+      "description": "Under claude-magpie only, inject the task-to-model routing table into the system prompt and route Agent and Workflow subagents via [model <id>] and [effort <level>] lines in the prompt."
     },
     {
       "name": "magpie-heads-up",

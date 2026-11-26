@@ -1,4 +1,4 @@
-import { test, expect } from 'claude-code/testing'
+import { test, expect, mock } from 'claude-code/testing'
 
 const PINNED = `export const meta = { name: 'x', description: 'y' }
 await agent('review', { label: 'a', model: 'opus' })
@@ -9,8 +9,9 @@ await agent('review', { label: 'a', model: 'opus' })
 // agent('commented', { model: 'opus' })
 await agent('verify', { label: 'b' })`
 
-const workflow = async ($: any, on: any, model: string, script: string) => {
+const workflow = async ($: any, on: any, model: string, script: string, env: Record<string, string> = {}) => {
   let ran = false
+  mock.env(on, env)
   on('session.model', () => ({ value: model }))
   on('tool.call', { tool: 'Workflow' }, () => ((ran = true), { result: { taskId: 't' } }))
   const r = await $.tool.call({ tool: 'Workflow', script })
@@ -41,4 +42,14 @@ test('Mythos: an unpinned agent() is denied with its line', async ($, on) => {
 
 test('Opus main loop: unpinned script passes', async ($, on) => {
   expect((await workflow($, on, 'claude-opus-5-5', UNPINNED)).ran).toBe(true)
+})
+
+test('claude-magpie: a Fable main loop runs an unpinned script', async ($, on) => {
+  const magpie = { ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425' }
+  expect((await workflow($, on, 'claude/claude-fable-5-2[1m]', UNPINNED, magpie)).ran).toBe(true)
+})
+
+test('another gateway: a Fable main loop is still checked', async ($, on) => {
+  const relay = { ANTHROPIC_BASE_URL: 'https://relay.example' }
+  expect((await workflow($, on, 'claude-fable-5-1', UNPINNED, relay)).ran).toBe(false)
 })

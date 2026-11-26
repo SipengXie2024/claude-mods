@@ -123,6 +123,24 @@ test('claude-magpie: prompt.compose injects routing table and available models',
   expect(text).toContain('`document-analysis`')
   expect(text).toContain('hakimi/gemini-4-neon')
   expect(text).toContain('Available Magpie models:')
+  expect(text).toContain('Workflow script `agent()` call')
+  expect(text).not.toContain('## Model aliases in this session')
+})
+
+test('claude-magpie: prompt.compose lists what each model alias resolves to', async ($, on) => {
+  const sections = await compose($, on, {
+    ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY,
+    CLAUDE_CODE_MODEL_CAPABILITIES: SAMPLE_CAPS,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: 'hakimi/gemini-4-neon[1m]',
+    ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude/claude-sonnet-5-5[1m]',
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: 'codex/gpt-6-astra',
+  })
+  const text = sections[1]?.text ?? ''
+  expect(text).toContain('## Model aliases in this session')
+  expect(text).toContain('- `opus` → `hakimi/gemini-4-neon[1m]`')
+  expect(text).toContain('- `sonnet` → `claude/claude-sonnet-5-5[1m]`')
+  expect(text).toContain('- `haiku` → `codex/gpt-6-astra`')
+  expect(text).not.toContain('- `fable` →')
 })
 
 test('claude-magpie: [model ...] strips directive and overrides model; [effort ...] pins turn.step', async () => {
@@ -208,7 +226,30 @@ test('claude-magpie: unknown model ID or invalid effort is denied', async () => 
   expect(badEffort.result.deny).toContain('Unknown effort level "ultra"')
 })
 
-test('claude-magpie: fork, workflow, resume, and magpie-tasks briefs are untouched', async () => {
+test('claude-magpie: a Workflow agent() is routed by its [model ...] and [effort ...] lines', async () => {
+  const h = createHarness({
+    ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY,
+    CLAUDE_CODE_MODEL_CAPABILITIES: SAMPLE_CAPS,
+  })
+  const { forwarded } = await h.spawn(
+    {
+      prompt: '[model claude/claude-opus-5-5]\n[effort high]\nImplement the fix.',
+      model: 'opus',
+      workflow: { runId: 'wf_1', agentIndex: 1 },
+    },
+    'wf-agent-1',
+  )
+  expect(forwarded.model).toBe('claude/claude-opus-5-5')
+  expect(forwarded.prompt).toBe('[effort high]\nImplement the fix.')
+  expect((await h.step({ agentId: 'wf-agent-1', effort: 'medium' })).effort).toBe('high')
+
+  // Without directives the script's own model option stands.
+  const plain = await h.spawn({ prompt: 'Review.', model: 'opus', workflow: { runId: 'wf_1', agentIndex: 2 } })
+  expect(plain.forwarded.model).toBe('opus')
+  expect(plain.forwarded.prompt).toBe('Review.')
+})
+
+test('claude-magpie: fork, resume, and magpie-tasks briefs are untouched', async () => {
   const h = createHarness({
     ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY,
     CLAUDE_CODE_MODEL_CAPABILITIES: SAMPLE_CAPS,
@@ -216,8 +257,7 @@ test('claude-magpie: fork, workflow, resume, and magpie-tasks briefs are untouch
   const prompt = '[model codex/gpt-6.2-astra]\n[effort max]\nDo work.'
 
   expect((await h.spawn({ prompt, fork: true })).forwarded.model).toBeUndefined()
-  expect((await h.spawn({ prompt, workflow: { runId: 'wf_1', agentIndex: 0 } })).forwarded.model).toBeUndefined()
-  expect((await h.spawn({ prompt, resume: 'agent-123' })).forwarded.model).toBeUndefined()
+  expect((await h.spawn({ prompt, resume: { agentId: 'agent-123' } })).forwarded.model).toBeUndefined()
 
   const mtPrompt = '[magpie-tasks task=t1 role=executor rule=r1 rules=v1 model=codex/gpt-6.2-astra effort=high]\n[model codex/gpt-6.2-astra]\nDo work.'
   expect((await h.spawn({ prompt: mtPrompt })).forwarded.model).toBeUndefined()

@@ -1,17 +1,27 @@
 import type { Register } from 'claude-code'
 
 // Workflow agents inherit the main-loop model unless each agent() call pins
-// one, and agent.spawn can only deny a workflow agent (not rewrite its model),
-// which would fail the run halfway. So the whole Workflow call is checked
-// up front: under a Fable or Mythos main loop, every agent() call must carry a literal
-// model: 'opus' in its own argument list. A pin only in meta.phases
-// (display-only), in a shared opts variable, or in a comment does not count.
+// one. The whole Workflow call is checked up front, so the script states every
+// agent's model before the run starts: under a Fable or Mythos main loop, every
+// agent() call must carry a literal model: 'opus' in its own argument list. A
+// pin only in meta.phases (display-only), in a shared opts variable, or in a
+// comment does not count.
 
 /** Main-loop models whose workflow agents must be pinned to Opus. */
 const PREMIUM = /fable|mythos/i
 const AGENT_CALL = /\bagent\s*\(/g
 const OPUS_PIN = /model\s*:\s*['"]opus['"]/
 const QUOTES = new Set(["'", '"', '`'])
+
+// claude-magpie sessions (ANTHROPIC_BASE_URL is the Magpie gateway) name every
+// subagent's model themselves (magpie-subagent-model), so this mod stays out.
+const MAGPIE_GATEWAY = 'http://127.0.0.1:3425'
+
+function isMagpieGateway(baseUrl: string | undefined): boolean {
+  if (typeof baseUrl !== 'string' || baseUrl.trim() === '') return false
+  const norm = (u: string) => u.trim().replace(/\/+$/, '').replace(/^http:\/\/localhost(?=[:/]|$)/i, 'http://127.0.0.1')
+  return norm(baseUrl) === MAGPIE_GATEWAY
+}
 
 /** Blank out // and /* *\/ comments (string-aware), keeping offsets and newlines. */
 function stripComments(text: string): string {
@@ -77,6 +87,7 @@ export const register: Register = on => {
   on('tool.call', { tool: 'Workflow' }, async ($, e, next) => {
     const model = await $.session.model()
     if (!PREMIUM.test(model)) return next(e)
+    if (isMagpieGateway(await $.env.get('ANTHROPIC_BASE_URL'))) return next(e)
 
     let script = e.script ?? ''
     if (e.scriptPath) script = await $.fs.read(e.scriptPath).catch(() => '')
