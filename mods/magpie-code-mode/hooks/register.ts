@@ -176,6 +176,16 @@ function isCodeModeEligibleSubagent(agentId?: string, subagentType?: string): bo
   return CODE_MODE_SUBAGENT_TYPES.has(subagentType)
 }
 
+/**
+ * Whether magpie-tasks routes and gates this session's subagents (a claude-telegram Router or a
+ * long-task architect). Its gates tell a subagent's calls apart by agentId, which the host leaves off
+ * the calls a plugin makes with `$.tool.call`, so a subagent's script here would run as the main
+ * loop: the Router's refusals would hit a worker, and an architect's file ranges would not hold.
+ */
+async function magpieTasksRoutesSubagents($: EngineInterface): Promise<boolean> {
+  return (await $.state.get({ plugin: 'magpie-tasks', key: 'routesSubagents' })).value === true
+}
+
 async function isCodeModeEnabled(
   $: EngineInterface,
   rt: Runtime,
@@ -185,6 +195,7 @@ async function isCodeModeEnabled(
   if (!(await isActive($, rt.gatewayUrl))) return false
   if (await isRouterMainLoop($, agentId)) return false
   if (!isCodeModeEligibleSubagent(agentId, subagentType)) return false
+  if (agentId !== undefined && (await magpieTasksRoutesSubagents($))) return false
   return sessionEnabled($, rt, await $.session.id(), await loadState($))
 }
 
@@ -430,6 +441,12 @@ async function runCodeCall(
   }
 
   return `${freshNotice}${step.output ?? '<repl-output><result>undefined</result></repl-output>'}`
+}
+
+declare module 'claude-code' {
+  interface PluginState {
+    'magpie-tasks': { routesSubagents: boolean }
+  }
 }
 
 export const register: Register = (on, options) => {

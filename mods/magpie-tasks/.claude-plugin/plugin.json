@@ -5,6 +5,7 @@
   "author": {
     "name": "sipeng"
   },
+  "types": "./types/index.d.ts",
   "userConfig": {
     "gatewayUrl": {
       "type": "string",

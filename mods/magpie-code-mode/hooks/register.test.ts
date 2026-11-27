@@ -1,3 +1,4 @@
+import type { On } from 'claude-code'
 import { test, expect, mock } from 'claude-code/testing'
 import {
   CODE_TOOL,
@@ -166,7 +167,19 @@ test('claude-magpie: registers code tool, hides fragmented tools, preserves cont
   expect(statusRes.text).toContain('已开启')
 })
 
-test('claude-telegram Router (MAGPIE_TASKS_ROLE=router): main loop keeps all native/channel tools, worker subagents still get Code Mode', async ($, on) => {
+// magpie-tasks as it publishes a Router's or an architect's session: it routes and gates the subagents.
+const MAGPIE_TASKS_ROUTING = {
+  name: 'magpie-tasks',
+  register(on: On) {
+    on('session.start', async ($, e, next) => {
+      const r = await next(e)
+      await $.state.set({ plugin: 'magpie-tasks', key: 'routesSubagents' }, true)
+      return r
+    })
+  },
+}
+
+test('claude-telegram Router (MAGPIE_TASKS_ROLE=router): the main loop and the workers magpie-tasks routes keep all native/channel tools', { plugins: [MAGPIE_TASKS_ROUTING] }, async ($, on) => {
   mock.env(on, { ...MAGPIE_ENV, MAGPIE_TASKS_ROLE: 'router' })
   wireHost(on)
 
@@ -189,11 +202,22 @@ test('claude-telegram Router (MAGPIE_TASKS_ROLE=router): main loop keeps all nat
   })
   expect(routerPrompt.sections.some(s => s.id === 'magpie-code-mode')).toBe(false)
 
-  // Worker subagent (agentId present): gets Code Mode and hides Bash/Read while keeping tg-channel/tg-router.
-  expect((await $.tool.offer({ tool: CODE_TOOL, provider: { kind: 'plugin', plugin: 'magpie-code-mode' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(true)
-  expect((await $.tool.offer({ tool: 'Bash', provider: { kind: 'core' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(false)
-  expect((await $.tool.offer({ tool: 'Read', provider: { kind: 'core' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(false)
+  // Worker subagent: magpie-tasks gates its calls by agentId, which a script's $.tool.call would lose,
+  // so it keeps Bash/Read and gets no Code Mode; a code call it still makes is refused.
+  expect((await $.tool.offer({ tool: CODE_TOOL, provider: { kind: 'plugin', plugin: 'magpie-code-mode' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(false)
+  expect((await $.tool.offer({ tool: 'Bash', provider: { kind: 'core' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(true)
+  expect((await $.tool.offer({ tool: 'Read', provider: { kind: 'core' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(true)
   expect((await $.tool.offer({ tool: 'mcp__tg-channel__reply', provider: { kind: 'mcp', server: 'tg-channel' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(true)
+  const refused = await $.tool.call({ tool: CODE_TOOL, code: '1', agentId: 'worker-1' } as never)
+  expect(refused.deny).toContain('disabled')
+})
+
+test('subagents of a claude-magpie session magpie-tasks does not route get Code Mode', async ($, on) => {
+  mock.env(on, MAGPIE_ENV)
+  wireHost(on)
+  await $.session.start({ cwd: '/home/ubuntu', isInteractive: true, surface: 'terminal' })
+  expect((await $.tool.offer({ tool: CODE_TOOL, provider: { kind: 'plugin', plugin: 'magpie-code-mode' }, for: 'list', agentId: 'sub-1' })).isOffered).toBe(true)
+  expect((await $.tool.offer({ tool: 'Bash', provider: { kind: 'core' }, for: 'list', agentId: 'sub-1' })).isOffered).toBe(false)
 })
 
 const CODE_PROVIDER = { kind: 'plugin', plugin: 'magpie-code-mode' } as const

@@ -43,6 +43,10 @@ export E=$(REPO=$PWD bash mods/magpie-tasks/e2e/setup.sh)
 bash mods/magpie-tasks/e2e/e1-scope.sh      # dialog pages, Esc, the ordinary-session choice
 ```
 
-E1 uses Haiku 5.5 and records no task; it ends with `ALL PASS`. Delete `$E` afterwards. Scenarios
+E1 uses Haiku 5.5 and records no task; it ends with `ALL PASS`. After a change to how magpie-tasks
+publishes `routesSubagents`, or to magpie-code-mode's subagent rules, run
+`bash mods/magpie-tasks/e2e/e23-code-mode-worker.sh` in the same `$E`: it installs magpie-code-mode,
+starts a Router on Opus 5.5, and checks that its worker runs Bash natively, makes no code-mode call and
+is not refused as the Router (about two minutes; `ALL PASS`). Delete `$E` afterwards. Scenarios
 that launch background architects (E3 and later) cost more; `e2e/lib.sh` and README "检查" describe
 them.

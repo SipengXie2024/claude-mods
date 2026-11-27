@@ -21,6 +21,7 @@ export interface Host {
   clock: { after: E['clock']['after']; every: E['clock']['every'] }
   settings: { read: E['settings']['read'] }
   tool: { register: E['tool']['register'] }
+  state: { routesSubagents: (value: boolean) => Promise<unknown> }
   plugin: { root: string }
 }
 
@@ -51,6 +52,7 @@ export function hostEngine($: EngineInterface): Host {
     clock: { after: (ms, fn) => $.clock.after(ms, fn), every: (ms, fn) => $.clock.every(ms, fn) },
     settings: { read: (args => $.settings.read(args as never)) as E['settings']['read'] },
     tool: { register: spec => $.tool.register(spec) },
+    state: { routesSubagents: value => $.state.set({ plugin: 'magpie-tasks', key: 'routesSubagents' }, value) },
     plugin: { root: $.plugin.root },
   }
 }

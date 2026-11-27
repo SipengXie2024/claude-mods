@@ -237,6 +237,7 @@ export const register: Register = (on, options) => {
       if (problem !== null) {
         st.role = 'inactive'
         loaded = null
+        await host.state.routesSubagents(false)
         host.ui.log(problem)
         await io.log(`role inactive: ${problem}`)
         return false
@@ -281,6 +282,8 @@ export const register: Register = (on, options) => {
       })
     }
     if (role === 'architect') resumeQuestions(c)
+    // a resumed conversation's role replaces the earlier one's, whose tools stay registered
+    await host.state.routesSubagents(role === 'router' || role === 'architect')
     return true
   }
 

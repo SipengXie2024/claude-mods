@@ -134,6 +134,7 @@ export async function registerTools(ctx: Ctx, role: Role): Promise<void> {
     const spec = TOOL_SPECS[name]
     await ctx.host.tool.register({ name, description: spec.description, inputSchema: spec.inputSchema, isDeferred: false })
   }
+  if (names.length > 0) await ctx.host.state.routesSubagents(true)
 }
 
 // The tool a full name (mcp__magpie-tasks__<name>) calls, and whose handler serves it.
