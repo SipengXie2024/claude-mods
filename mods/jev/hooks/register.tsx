@@ -297,16 +297,22 @@ async function savePin($: $, session: string, value: boolean): Promise<void> {
   if (rec) await writeRecord($, session, { ...rec, pinned: value })
 }
 
+/**
+ * Whether the main loop's last `advisor_tool` reminder offered the advisor, as Claude Code sent it and
+ * as the model read it. Claude Code offers the advisor to Claude models alone (11-20 to 11-30: none of
+ * 36 sessions run only on Neon and 17 only on GPT got the reminder, and the 75 of Magpie's 83 advisor
+ * asks whose waiting request was found all waited in a Claude request), and says "The advisor tool is
+ * no longer available" when it takes it away;
+ * advisor-guard has the model read "Never consult the advisor tool." in its place under Fable and Mythos.
+ * The advisor setting alone said nothing of either. False until a reminder came.
+ */
+let mainAdvisor = false
+const ADVISOR_WITHHELD = /no longer available|Never consult the advisor tool/
+/** Models advisor-guard tells never to consult the advisor (its PREMIUM). */
+const NO_ADVISOR_MODEL = /fable|mythos/i
+
 async function advisorAvailable($: $): Promise<boolean> {
-  try {
-    const s = (await $.settings.read()) as { advisorModel?: unknown }
-    if (typeof s.advisorModel === 'string' && s.advisorModel) return true
-  } catch { /* fall through */ }
-  try {
-    return (await $.tool.list()).some((t) => t.name.toLowerCase() === 'advisor')
-  } catch {
-    return false
-  }
+  return mainAdvisor && !NO_ADVISOR_MODEL.test(await $.session.model())
 }
 
 /** Fixed codes only: an evaluator error can quote a URL or a server's text. */
@@ -796,6 +802,13 @@ function holdSubagent(agentId: string, loop: Loop, carry: boolean): void {
 }
 
 export const register: Register = (on) => {
+  mainAdvisor = false
+  on('prompt.attachment', { type: 'advisor_tool' }, async ($, e, next) => {
+    const out = await next(e)
+    if (e.agentId === undefined) mainAdvisor = out.text !== null && !ADVISOR_WITHHELD.test(e.text) && !ADVISOR_WITHHELD.test(out.text)
+    return out
+  })
+
   on('prompt.submit', async ($, e, next) => {
     // A prompt delivered into a running turn joins that turn's steps.
     if (e.turnId !== undefined) return next(e)

@@ -146,6 +146,8 @@ function world(on: On, o: Opts = {}): World {
     return { value: w.messages as never }
   })
   on('settings.read', () => ({ value: (o.settings ?? {}) as never }))
+  // the engine's own text for an attachment, as the request carries it
+  on('prompt.attachment', ($, e) => ({ text: e.text }))
   on('tool.list', () => ({ value: [] }))
   on('ui.status', ($, e) => (w.status.push(e.text ?? ''), { value: undefined }))
   on('ui.toast', ($, e) => (w.toasts.push(e.text), { value: undefined }))
@@ -786,18 +788,42 @@ describe('follow-up signal', () => {
     expect(journal(w)[0]!.followUp).toMatchObject({ yes: false })
   })
 
+  /** The advisor reminder Claude Code sends the main loop when it offers the advisor tool. */
+  const offered = ($: any, text = '# Advisor Tool\n\nCall advisor BEFORE substantive work.') =>
+    $.prompt.attachment({ type: 'advisor_tool', text, origin: { kind: 'engine' } } as never)
+  const faulted = { 'session:sess-1': { max: 'max', last: 'max', followUp: { yes: true, streak: 1, hiLosses: 1 }, at: 1 } }
+
   test('a fault after the previous prompt already ran at max adds the advisor note', async ($, on) => {
-    const w = world(on, { settings: { advisorModel: 'fable' }, store: { 'session:sess-1': { max: 'max', last: 'max', followUp: { yes: true, streak: 1, hiLosses: 1 }, at: 1 } } })
+    const w = world(on, { settings: { advisorModel: 'fable' }, store: faulted })
     history(w)
+    await offered($)
     await submit($, '不对，还是错的')
     await step($, 0)
     expect(w.contexts.at(-1)).toEqual([ADVISOR_NOTE])
     expect(journal(w)[0]!.followUp).toMatchObject({ yes: true, advisor: true, streak: 2 })
   })
 
-  test('no advisor configured: no note', async ($, on) => {
-    const w = world(on, { store: { 'session:sess-1': { max: 'max', last: 'max', followUp: { yes: true, streak: 1, hiLosses: 1 }, at: 1 } } })
+  test('no advisor reminder reached the main loop: no note, the advisor setting alone says nothing', async ($, on) => {
+    // Claude Code offers no advisor to Neon or GPT, whatever advisorModel says
+    const w = world(on, { model: 'hakimi/gemini-4-neon[1m]', settings: { advisorModel: 'fable' }, store: faulted })
     history(w)
+    await submit($, '不对，还是错的')
+    expect(w.contexts.at(-1)).toBeUndefined()
+  })
+
+  test('an advisor Claude Code took away, or one advisor-guard withholds, gets no note', async ($, on) => {
+    const w = world(on, { settings: { advisorModel: 'fable' }, store: faulted })
+    history(w)
+    await offered($)
+    await offered($, 'The advisor tool is no longer available; disregard the earlier advisor instructions.')
+    await submit($, '不对，还是错的')
+    expect(w.contexts.at(-1)).toBeUndefined()
+  })
+
+  test('a Mythos main loop gets no note: advisor-guard tells it never to consult the advisor', async ($, on) => {
+    const w = world(on, { model: 'claude/claude-mythos-5-1[1m]', settings: { advisorModel: 'fable' }, store: faulted })
+    history(w)
+    await offered($)
     await submit($, '不对，还是错的')
     expect(w.contexts.at(-1)).toBeUndefined()
   })

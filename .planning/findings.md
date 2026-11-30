@@ -616,3 +616,10 @@ Probe hooks in the same session (/tmp/mt-e2e-qg8n), a second `claude-magpie` ses
 
 - 11-27 的决定让 magpie-code-mode 避开 magpie-tasks 路由子代理的会话（`magpie-tasks.routesSubagents`），但 magpie-tasks 已停用，这个状态不再出现。Router 会话 `c835fbdb` 中 11-26、11-27 的 7 个 worker（1570–1598）在 Code Mode 脚本里调用 Bash，全部被 tg-router 当成 Router 自己干活拒绝；11-30 的端到端会话里 Haiku worker 同样如此。
 - 修复：tg-router 在 session.start 公布 `$.state` `tg-router.gatesMainLoop = true`，magpie-code-mode 读到它或 magpie-tasks 的状态都不给子代理 Code Mode。
+
+## 2026-11-30 — advisor：哪些模型拿得到，谁该管
+
+- Neon、GPT 用不了 advisor：11-20 至 11-30 只跑 Neon 的 36 个会话、只跑 GPT 的 17 个会话没有一个收到 `advisor_tool` 提醒（只跑 Claude 模型的 82 个会话里 33 个收到）；Magpie 一周 83 次 advisor 询问中能对上父请求的 75 次，父请求全是 Claude 模型（另 8 次对不上父请求）。Claude Code 只给它认识的 Claude 模型挂 advisor（2.1.332 的 `advisor_tool` 附件带 `available`/`toolChange`，取消时发 "The advisor tool is no longer available"）。
+- jev 的 advisor 提示原来只看全局 `advisorModel`，Neon/GPT 会被要求调用一个不存在的工具，Fable/Mythos 会被要求做 advisor-guard 禁止的事。改为：主循环最近一次 `advisor_tool` 提醒确实提供了 advisor（引擎原文和其他插件改写后的文字都不是"不再可用"或"Never consult"），且模型不是 Fable/Mythos。
+- advisor-guard 原来对子代理一律放行（假设子代理跑 Opus）。claude-magpie 下子代理会被路由到 Mythos 5.1：11-30 06:43–07:00 Magpie 代答 17 次 advisor，每次把 46–55 万 token 的整段对话交给新的 Claude Code（只读到 22,237 的系统提示和工具），16 次在 55 秒超时。现在按子代理自己的模型判断（`$.agent.list()` 的 `model`，Workflow 子代理取 `agent.spawn` 解析出的模型）。
+- 仍存在：Opus 会话经 Magpie 询问 advisor 时，每次询问也是新的 Claude Code 读入整段对话，不复用上一次询问的缓存（同一周 37 次成功询问的父请求是 Opus 5.5）。
