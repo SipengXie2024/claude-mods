@@ -43,7 +43,10 @@ a known thread go straight to their worker).
    is handled by magpie-tasks: a cut-off check starts again, and for a cut-off
    worker you get a message; reply to it (in the terminal, just say so) and the
    worker carries on. A worker that cannot be resumed makes the reply go to the
-   Router, which dispatches it to a new worker with the task's original request.
+   Router: a reply that asks for more work goes to a new worker with the task's
+   original request, and one that asks for none (thanks, a remark) is answered
+   by the Router itself. A live worker that turns a reply away keeps its task:
+   the mod tries twice more and then tells you why under the reply.
    Claude Code's restored notice that an answered worker "didn't finish" is
    rewritten to say it had answered.
 

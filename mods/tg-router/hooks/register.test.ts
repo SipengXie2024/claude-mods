@@ -27,6 +27,10 @@ interface World {
   sendsToAgents: Record<string, any>[]
   /** whether a session.send reaches its worker */
   deliver: boolean
+  /** how many sends from now a live worker turns away before it takes one */
+  refuseNext: number
+  /** worker names whose loop has ended: the agent list says `completed` */
+  ended: Set<string>
   /** magpie-tasks takes the follow-up as an answer to the task's open question and tells the person this */
   handled?: string
   /** a hook beneath refuses every spawn */
@@ -43,7 +47,7 @@ interface World {
 }
 
 function world(on: On, o: { token?: boolean; magpie?: boolean } = {}): World {
-  const w: World = { calls: [], spawns: [], sendsToAgents: [], deliver: true, denySpawn: false, routed: [], registered: [], schemas: {}, clock: mock.clock(on, { now: 1_000 }), fail: 'no' }
+  const w: World = { calls: [], spawns: [], sendsToAgents: [], deliver: true, refuseNext: 0, ended: new Set(), denySpawn: false, routed: [], registered: [], schemas: {}, clock: mock.clock(on, { now: 1_000 }), fail: 'no' }
   // the kit's spawn answers no agentId; each spawn's loop is `a-<n>` in the agent list
   on('agent.spawn', ($, e) => {
     if (w.denySpawn) return { deny: 'no workers now' }
@@ -51,11 +55,12 @@ function world(on: On, o: { token?: boolean; magpie?: boolean } = {}): World {
     return { model: e.model ?? 'inherit' }
   })
   on('agent.list', () => ({
-    value: w.spawns.map((sp, i) => ({ id: `a-${i + 1}`, name: sp.name, description: sp.description, type: 'general-purpose', status: 'running' })),
+    value: w.spawns.map((sp, i) => ({ id: `a-${i + 1}`, name: sp.name, description: sp.description, type: 'general-purpose', status: w.ended.has(sp.name) ? 'completed' : 'running' })) as never,
   }))
   on('session.send', ($, e) => {
     w.sendsToAgents.push(e)
     if (w.handled !== undefined) return { isDelivered: false as const, reason: `magpie-tasks answered a decision: ${w.handled}` }
+    if (w.refuseNext > 0) return (w.refuseNext--, { isDelivered: false as const, reason: 'is already being resumed, so this message was not delivered' })
     return w.deliver ? { isDelivered: true as const } : { isDelivered: false as const, reason: 'no agent by that id' }
   })
   on('session.start', ($, e) => ({ cwd: e.cwd }))
@@ -109,6 +114,13 @@ const bash = ($: any, description: string, command = 'herdr pane list', agentId?
   $.tool.call({ tool: 'Bash', command, description, ...(agentId ? { agentId } : {}) })
 const complete = ($: any, turnId: string, reason = 'answer', durationMs = 45_000) =>
   $.turn.complete({ turnId, answer: 'done', durationMs, isAborted: reason === 'aborted', reason })
+/** Moves the clock a second at a time until `p` settles: the mod's waits between tries are held till then. */
+async function settled<T>(w: World, p: Promise<T>): Promise<T> {
+  let done = false
+  void p.then(() => (done = true), () => (done = true))
+  for (let s = 0; !done && s < 30; s++) await w.clock.advance(1_000)
+  return p
+}
 const sends = (w: World) => w.calls.filter((c) => c.method === 'sendMessage')
 const edits = (w: World) => w.calls.filter((c) => c.method === 'editMessageText')
 
@@ -374,15 +386,45 @@ describe('follow-ups', () => {
     const w = world(on)
     await dispatched($, w)
     w.deliver = false
+    w.ended.add('tg-7051661301-878')
     await $.prompt.submit({ text: REPLY('904', '878'), wait: false, origin: CHANNEL })
     expect(sends(w).at(-1)!.body.text).toContain('原来的 worker 已经不在了')
     expect(sends(w).at(-1)!.body.reply_parameters.message_id).toBe(904)
     const routed = w.routed.at(-1)!
     expect(routed.text).toContain('message_id="904"')
     expect(routed.context!.join('\n')).toContain('is gone')
+    // the Router judges: more work is dispatched, a remark is answered
+    expect(routed.context!.join('\n')).toContain('Nothing to do (thanks, an acknowledgement, a remark): do not dispatch')
     // the Router can dispatch it
     const r = await $.tool.call({ tool: DISPATCH, chat_id: '7051661301', message_id: '904', title: '重派', ack: '收到。' } as never)
     expect(JSON.stringify(r)).toContain('tg-7051661301-904')
+  })
+
+  test('a live worker that turns a reply away keeps its task: tried three times, the person told, no new worker', async ($, on) => {
+    const w = world(on)
+    await dispatched($, w)
+    w.refuseNext = 3
+    const before = w.routed.length
+    const r = await settled(w, $.prompt.submit({ text: REPLY('904', '878'), wait: false, origin: CHANNEL }))
+    expect(r.drop).toContain('没有收下')
+    expect(w.sendsToAgents.length).toBe(3)
+    expect(w.routed.length).toBe(before) // the Router is not asked to dispatch it
+    expect(sends(w).at(-1)!.body.text).toContain('没能转给「改 recap 超时」的 worker（它还在）')
+    expect(sends(w).at(-1)!.body.reply_parameters.message_id).toBe(904)
+    // the task is not lost: the next reply goes to the same worker
+    const again = await $.prompt.submit({ text: REPLY('905', '878'), wait: false, origin: CHANNEL })
+    expect(again.drop).toContain('已转给 worker')
+    expect(w.sendsToAgents.at(-1)).toMatchObject({ to: 'tg-7051661301-878' })
+  })
+
+  test('a reply a live worker turns away for a moment reaches it on a later try', async ($, on) => {
+    const w = world(on)
+    await dispatched($, w)
+    w.refuseNext = 1
+    const r = await settled(w, $.prompt.submit({ text: REPLY('904', '878'), wait: false, origin: CHANNEL }))
+    expect(r.drop).toContain('已转给 worker')
+    expect(w.sendsToAgents.length).toBe(2)
+    expect(sends(w).some((c) => String(c.body.text).includes('不在了'))).toBe(false)
   })
 
   test('a HANDBACK line returns the follow-up to the Router and stops routing it to the worker', async ($, on) => {
@@ -462,6 +504,7 @@ describe('forward', () => {
     const w = world(on)
     await dispatched($, w)
     w.deliver = false
+    w.ended.add('tg-7051661301-878')
     const r = await forwarded($, w)
     expect(JSON.stringify(r)).toContain('is gone')
     w.deliver = true
@@ -509,6 +552,7 @@ describe('dispatch failures and gone workers', () => {
     const w = world(on)
     await dispatched($, w)
     w.deliver = false
+    w.ended.add('tg-7051661301-878')
     await $.prompt.submit({ text: REPLY('904', '878', '再加个测试'), wait: false, origin: CHANNEL })
     w.deliver = true
     await $.tool.call({ tool: DISPATCH, chat_id: '7051661301', message_id: '904', title: '接着改', ack: '收到。' } as never)
@@ -524,6 +568,7 @@ describe('dispatch failures and gone workers', () => {
     const w = world(on)
     await dispatched($, w)
     w.deliver = false
+    w.ended.add('tg-7051661301-878')
     await $.prompt.submit({ text: REPLY('904', '878', '一'), wait: false, origin: CHANNEL })
     await $.prompt.submit({ text: REPLY('905', '878', '二'), wait: false, origin: CHANNEL })
     w.deliver = true
@@ -660,6 +705,18 @@ describe('the Router does no work', () => {
   })
 })
 
+// magpie-tasks as it publishes the Router's session: it routes and gates the workers.
+const MAGPIE_TASKS_ROUTING = {
+  name: 'magpie-tasks',
+  register(on: On) {
+    on('session.start', async ($, e, next) => {
+      const r = await next(e)
+      await $.state.set({ plugin: 'magpie-tasks', key: 'routesSubagents' }, true)
+      return r
+    })
+  },
+}
+
 describe('messages typed in the terminal', () => {
   const COMPOSER = { kind: 'composer' as const }
   const typed = async ($: any, text: string) => $.prompt.submit({ text, wait: false, origin: COMPOSER })
@@ -721,7 +778,7 @@ describe('messages typed in the terminal', () => {
     expect(w.spawns[0]!.model).toBe('opus')
   })
 
-  test('under claude-magpie each typed message carries its message_id for magpie-tasks, and a named model goes with its reason', async ($, on) => {
+  test('under claude-magpie each typed message carries its message_id for magpie-tasks, and a named model goes with its reason', { plugins: [MAGPIE_TASKS_ROUTING] }, async ($, on) => {
     const w = world(on, { magpie: true })
     await $.session.start({ cwd: '/home/u', surface: null, isInteractive: true })
     expect(Object.keys(w.schemas['dispatch']!.properties)).toEqual(['chat_id', 'message_id', 'title', 'ack', 'model', 'model_reason'])
@@ -736,6 +793,19 @@ describe('messages typed in the terminal', () => {
     // The Agent input takes only aliases, so the named model travels in the brief for magpie-tasks.
     expect(w.spawns[0]!.model).toBe(undefined)
     expect(w.spawns[0]!.prompt).toContain('[model claude/claude-sonnet-5-5]\n[model-reason user: 用 Sonnet 看看这个报错]')
+    expect(w.spawns[0]!.prompt).toContain('[magpie-tasks-request daily chat=tui')
+    expect(w.spawns[0]!.prompt).toContain('The task rules magpie-tasks appends below')
+  })
+
+  test('under claude-magpie without magpie-tasks a named model still travels in the brief, and no task rules are promised', async ($, on) => {
+    const w = world(on, { magpie: true })
+    await $.session.start({ cwd: '/home/u', surface: null, isInteractive: true })
+    await typed($, '用 Sonnet 看看这个报错')
+    await $.tool.call({ tool: DISPATCH, chat_id: 'tui', message_id: terminalId(w), title: '看报错', ack: '收到。', model: 'claude/claude-sonnet-5-5', model_reason: '用 Sonnet 看看这个报错' } as never)
+    const brief = w.spawns[0]!.prompt as string
+    expect(brief.startsWith('[model claude/claude-sonnet-5-5]\nYou are a worker')).toBe(true)
+    expect(brief).not.toContain('magpie-tasks')
+    expect(brief).toContain('work in your own worktree and branch')
   })
 })
 

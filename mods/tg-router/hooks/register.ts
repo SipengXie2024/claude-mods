@@ -1,8 +1,8 @@
 import type { EngineInterface, Next, PromptSubmitInput, Register, Timer } from 'claude-code'
 import { describeTool, parseChannelTag, renderFinal, renderLive, type EndReason, type Turn } from '../src/card'
-import { CHANNEL_SERVER, DISPATCH, FORWARD, FORWARD_LONG, routerDeny, routerSends, TERMINAL_CHAT } from '../src/gate'
+import { CHANNEL_SERVER, DISPATCH, FORWARD, FORWARD_LONG, PLUGIN, routerDeny, routerSends, TERMINAL_CHAT } from '../src/gate'
 import { channelBody, DECISION_HANDLED, indexPath, MAGPIE_GATEWAY, messageKind, ownerOf, RATING_TEXT, readIndex, terminalHintLine, workerHintLine, workerOfAgent, type MagpieIndex } from '../src/magpie'
-import { answerNotPosted, followUp, handedBack, lostWorker, restoredNotice, routerContext, takeOver, terminalAnswer, terminalContext, workerBrief } from '../src/prompts'
+import { answerNotPosted, followUp, handedBack, lostWorker, refusedFollowUp, restoredNotice, routerContext, takeOver, terminalAnswer, terminalContext, workerBrief } from '../src/prompts'
 import * as tasks from '../src/tasks'
 import * as tg from '../src/telegram'
 import type { TgIo } from '../src/telegram'
@@ -46,8 +46,11 @@ const MAX_TEXT = 4000
 /** a message the Router read but never dispatched or forwarded is forgotten after this */
 const REQUEST_TTL = 24 * 3600_000
 export const WORKER_MODEL = 'opus'
-/** this plugin's name: the origin of the prompts it submits */
-const PLUGIN = 'tg-router'
+/** a follow-up a live worker turned away is sent this many times in all, this far apart */
+const SEND_TRIES = 3
+const SEND_RETRY_MS = 2_000
+/** a worker loop in these states is alive: a follow-up it turns away goes to no new worker */
+const LIVE = new Set(['pending', 'running', 'waiting', 'idle'])
 
 type Tracked = Turn & { attempts: number; chain: Promise<void> }
 /**
@@ -106,6 +109,14 @@ let magpie: boolean | null = null
 async function magpieActive($: EngineInterface): Promise<boolean> {
   magpie ??= (await $.env.get('ANTHROPIC_BASE_URL')) === MAGPIE_GATEWAY
   return magpie
+}
+
+/**
+ * Whether magpie-tasks routes this session's workers: installed, enabled and in the Router role. Read
+ * afresh, as magpie-tasks sets it at its own session.start.
+ */
+async function magpieTasksRoutes($: EngineInterface): Promise<boolean> {
+  return (await magpieActive($)) && (await $.state.get({ plugin: 'magpie-tasks', key: 'routesSubagents' })).value === true
 }
 
 /** magpie-tasks' Telegram index, read afresh: magpie-tasks writes it from other hooks and sessions. */
@@ -232,15 +243,15 @@ async function dispatch($: EngineInterface, a: DispatchArgs): Promise<string> {
   // the task exists before the worker starts, so even a first run that ends at once finds it
   await tasks.create(kv($), { name, title, chatId: req.chatId, rootId: messageId, request: req.text, messageIds: [messageId], createdAt: now })
   const terminal = req.chatId === TERMINAL_CHAT
-  // under claude-magpie, magpie-tasks routes the model by the header; a model the person named
-  // travels in the brief as [model <id>] (the Agent input takes only aliases) with their words as the reason
-  const prompt = magpieMode
-    ? [
-        `[magpie-tasks-request daily chat=${req.chatId} message=${messageId} worker=${name}]`,
-        ...(model ? [`[model ${model}]`, `[model-reason user: ${reason}]`] : []),
-        workerBrief(title, req.text, terminal, true),
-      ].join('\n')
-    : workerBrief(title, req.text, terminal)
+  // under claude-magpie a model the person named travels in the brief as [model <id>] (the Agent
+  // input takes only aliases), which magpie-tasks, or magpie-subagent-model without it, reads; when
+  // magpie-tasks routes the workers it reads the header and the person's words as the reason
+  const routed = await magpieTasksRoutes($)
+  const prompt = [
+    ...(routed ? [`[magpie-tasks-request daily chat=${req.chatId} message=${messageId} worker=${name}]`] : []),
+    ...(model ? [`[model ${model}]`, ...(routed ? [`[model-reason user: ${reason}]`] : [])] : []),
+    workerBrief(title, req.text, terminal, routed),
+  ].join('\n')
   const spawned = await $.agent
     .spawn({ prompt, description: title, name, ...(magpieMode ? {} : { model: WORKER_MODEL }) })
     .catch(async (err) => {
@@ -262,20 +273,35 @@ async function dispatch($: EngineInterface, a: DispatchArgs): Promise<string> {
   return `已派给 worker ${name}（${title}）。它的回答会由 host 发到 Telegram，你不用再回复。`
 }
 
+/** Whether the loop a follow-up goes to is alive: started, in a run, or between runs. */
+async function workerLive($: EngineInterface, owner: tasks.Task, to: string | { agentId: string }): Promise<boolean> {
+  const id = typeof to === 'string' ? owner.agentId : to.agentId
+  const row = (await $.agent.list()).find((a) => (id !== undefined && a.id === id) || (typeof to === 'string' && a.name === to))
+  return row !== undefined && LIVE.has(row.status)
+}
+
 /**
  * Sends a follow-up to its task's worker. Under claude-magpie, magpie-tasks may instead take the
  * words as the person's answer to the task's open question, carry it out and tell the person
- * (`magpie`, with what they were told). When the worker is gone (`lost`) the message becomes a request
- * the Router dispatches, carrying the task's original request.
+ * (`magpie`, with what they were told). A live worker that turns it away even after SEND_TRIES
+ * sends keeps the task (`refused`, with its reason): the message goes to no new worker. When the
+ * worker is gone (`lost`) the message becomes a request the Router may dispatch, carrying the task's
+ * original request.
  */
-type Delivery = { to: 'worker' } | { to: 'magpie'; told: string } | { to: 'lost' }
+type Delivery = { to: 'worker' } | { to: 'magpie'; told: string } | { to: 'refused'; reason: string } | { to: 'lost' }
 async function deliver($: EngineInterface, owner: tasks.Task, req: Request, now: number): Promise<Delivery> {
   const terminal = req.chatId === TERMINAL_CHAT
   await tasks.addFollowUp(kv($), owner.name, req.messageId, req.text, now)
   // magpie-tasks may have put another executor in the worker's place
   const current = (await magpieActive($)) ? ownerOf(await magpieIndex($), owner.name) : undefined
   const to = current && current.ownerAgentId !== owner.agentId ? { agentId: current.ownerAgentId } : owner.name
-  const sent = await $.session.send({ to, text: followUp(req.messageId, req.text, terminal) })
+  const send = () => $.session.send({ to, text: followUp(req.messageId, req.text, terminal) })
+  let sent = await send()
+  // a live worker may turn a message away for a moment, as while the message before it resumes it
+  for (let tries = 1; !sent.isDelivered && !sent.reason.startsWith(DECISION_HANDLED) && tries < SEND_TRIES && (await workerLive($, owner, to)); tries++) {
+    await $.clock.sleep(SEND_RETRY_MS)
+    sent = await send()
+  }
   if (sent.isDelivered) {
     requests.delete(reqKey(req.chatId, req.messageId))
     await tasks.setState(kv($), owner.name, 'running', now)
@@ -286,6 +312,12 @@ async function deliver($: EngineInterface, owner: tasks.Task, req: Request, now:
   if (sent.reason.startsWith(DECISION_HANDLED)) {
     requests.delete(reqKey(req.chatId, req.messageId))
     return { to: 'magpie', told: sent.reason.slice(DECISION_HANDLED.length) }
+  }
+  await io($).log(`follow-up ${req.chatId}:${req.messageId} to ${owner.name} not delivered: ${sent.reason}`)
+  if (await workerLive($, owner, to)) {
+    requests.delete(reqKey(req.chatId, req.messageId))
+    await tasks.removeMessage(kv($), owner.name, req.messageId)
+    return { to: 'refused', reason: sent.reason }
   }
   await tasks.setState(kv($), owner.name, 'lost', now)
   await tasks.removeMessage(kv($), owner.name, req.messageId)
@@ -309,7 +341,8 @@ async function forward($: EngineInterface, a: ForwardArgs): Promise<string> {
   const now = await $.clock.now()
   const terminal = req.chatId === TERMINAL_CHAT
   const d = await deliver($, owner, req, now)
-  if (d.to === 'lost') return `${lostWorker(owner.title)} Call ${DISPATCH} with chat_id ${req.chatId} and message_id ${req.messageId}.`
+  if (d.to === 'lost') return `${lostWorker(owner.title)} The message's chat_id is ${req.chatId} and its message_id ${req.messageId}.`
+  if (d.to === 'refused') return refusedFollowUp(owner.name, owner.title, d.reason)
   if (d.to === 'magpie') {
     return `magpie-tasks took this message as the person's answer to the open question of "${owner.title}" and carried it out; the person ${terminal ? 'sees the result in this terminal' : 'was told under the message'}: ${d.told} Do not reply about it again.`
   }
@@ -445,6 +478,8 @@ export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
     const out = await next(e)
     magpie = (await $.env.get('ANTHROPIC_BASE_URL')) === MAGPIE_GATEWAY
+    // written out: the host lists the state a module writes from literal references
+    await $.state.set({ plugin: 'tg-router', key: 'gatesMainLoop' }, true)
     await ensureTools($)
     inbox = await inboxDir($)
     await tasks.prune(kv($), await $.clock.now())
@@ -505,7 +540,11 @@ export const register: Register = (on) => {
       const d = await deliver($, owner, req, now)
       if (d.to === 'worker') return { drop: `tg-router: 已转给 worker（${owner.title}）` }
       if (d.to === 'magpie') return { drop: `tg-router: magpie-tasks 把它当作「${owner.title}」待决定问题的回答处理了：${d.told}` }
-      await tg.send(io($), tag.chatId, `这件事（${owner.title}）原来的 worker 已经不在了，可能是会话重启过。已交给 Router 重新派发。`, tag.messageId, true)
+      if (d.to === 'refused') {
+        await tg.send(io($), tag.chatId, `没能转给「${owner.title}」的 worker（它还在）：${d.reason}。请稍后再回复一次。`, tag.messageId, true)
+        return { drop: `tg-router: 「${owner.title}」的 worker 没有收下：${d.reason}` }
+      }
+      await tg.send(io($), tag.chatId, `这件事（${owner.title}）原来的 worker 已经不在了，可能是会话重启过。已交给 Router：要接着做，就由新的 worker 接手。`, tag.messageId, true)
       armed = { ...requests.get(reqKey(tag.chatId, tag.messageId))!, at: now }
       return next({ ...e, context: [...(e.context ?? []), routerContext(await tasks.openTasks(kv($), tag.chatId), now), lostWorker(owner.title)] })
     }

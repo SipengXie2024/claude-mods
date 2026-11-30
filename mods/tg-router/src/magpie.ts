@@ -5,6 +5,14 @@
 // task's current executor, to post a replacement executor's answer under the task, and to leave
 // replies to magpie-tasks' messages and to long tasks to magpie-tasks, which sits inside this mod.
 
+// The session value magpie-tasks publishes (its types/index.d.ts): true while it routes and gates the
+// session's subagents, as in the Router role. Unset when magpie-tasks is not installed or not enabled.
+declare module 'claude-code' {
+  interface PluginState {
+    'magpie-tasks': { routesSubagents: boolean }
+  }
+}
+
 /** The Magpie gateway: a session that talks to it was started by claude-magpie. */
 export const MAGPIE_GATEWAY = 'http://127.0.0.1:3425'
 

@@ -177,13 +177,15 @@ function isCodeModeEligibleSubagent(agentId?: string, subagentType?: string): bo
 }
 
 /**
- * Whether magpie-tasks routes and gates this session's subagents (a claude-telegram Router or a
- * long-task architect). Its gates tell a subagent's calls apart by agentId, which the host leaves off
- * the calls a plugin makes with `$.tool.call`, so a subagent's script here would run as the main
- * loop: the Router's refusals would hit a worker, and an architect's file ranges would not hold.
+ * Whether a gate of this session tells a subagent's calls apart by agentId: magpie-tasks routing a
+ * claude-telegram Router's or a long-task architect's subagents, or tg-router refusing the Router's
+ * own work. The host leaves agentId off the calls a plugin makes with `$.tool.call`, so a subagent's
+ * script here would run as the main loop: the Router's refusals would hit a worker (11-26: every Bash
+ * of seven workers' scripts refused as the Router's), and an architect's file ranges would not hold.
  */
-async function magpieTasksRoutesSubagents($: EngineInterface): Promise<boolean> {
+async function subagentCallsGatedByAgentId($: EngineInterface): Promise<boolean> {
   return (await $.state.get({ plugin: 'magpie-tasks', key: 'routesSubagents' })).value === true
+    || (await $.state.get({ plugin: 'tg-router', key: 'gatesMainLoop' })).value === true
 }
 
 async function isCodeModeEnabled(
@@ -195,7 +197,7 @@ async function isCodeModeEnabled(
   if (!(await isActive($, rt.gatewayUrl))) return false
   if (await isRouterMainLoop($, agentId)) return false
   if (!isCodeModeEligibleSubagent(agentId, subagentType)) return false
-  if (agentId !== undefined && (await magpieTasksRoutesSubagents($))) return false
+  if (agentId !== undefined && (await subagentCallsGatedByAgentId($))) return false
   return sessionEnabled($, rt, await $.session.id(), await loadState($))
 }
 
@@ -446,6 +448,7 @@ async function runCodeCall(
 declare module 'claude-code' {
   interface PluginState {
     'magpie-tasks': { routesSubagents: boolean }
+    'tg-router': { gatesMainLoop: boolean }
   }
 }
 

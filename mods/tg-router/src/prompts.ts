@@ -2,11 +2,11 @@ import { CHANNEL_PREFIX, DISPATCH, FORWARD, TERMINAL_CHAT } from './gate'
 import type { Task } from './tasks'
 
 /**
- * The first prompt of a worker: its rules, then the request as the person sent it. Under
- * claude-magpie (`magpie`) magpie-tasks gives the worker its working directory (open_project) and the report
- * lines that end each answer, so the brief leaves both to the task rules magpie-tasks appends.
+ * The first prompt of a worker: its rules, then the request as the person sent it. When magpie-tasks
+ * routes the session's workers (`routed`) it gives the worker its working directory (open_project) and
+ * the report lines that end each answer, so the brief leaves both to the task rules magpie-tasks appends.
  */
-export function workerBrief(title: string, request: string, terminal = false, magpie = false): string {
+export function workerBrief(title: string, request: string, terminal = false, routed = false): string {
   const where = terminal
     ? `You are a worker for one task the person typed in the terminal of the Router session: "${title}".
 The person's original message is at the end of this prompt; read it, not only the title.
@@ -30,7 +30,7 @@ The person's original message is at the end of this prompt; read it, not only th
   If one is not about this task, do not work on it: put a line
   HANDBACK <its message_id>: <one-sentence reason>
   in your final answer. The host gives it back to the Router and removes the line.`
-  const isolation = magpie
+  const isolation = routed
     ? `- The task rules magpie-tasks appends below say where to change a project and which status lines
   end each answer; follow them.`
     : `- Before you edit a git repository that another task or a person may also be editing,
@@ -117,9 +117,14 @@ export function handedBack(reason: string, original: string): string {
   return `worker 交回了这条消息，理由：${reason}\n${original}`
 }
 
-/** Why a reply comes to the Router; the dispatch it asks for carries the task's request. */
+/** Why a reply comes to the Router; a dispatch of it carries the task's request. */
 export function lostWorker(title: string): string {
-  return `The worker of the task "${title}", which this message replies to, is gone (the session restarted); the person was told. Dispatch the message: the new worker gets the task's original request with it and takes the task over.`
+  return `The worker of the task "${title}", which this message replies to, is gone (the session restarted); the person was told. Judge what the message asks. More work on that task (a question about it, a correction, an approval, an instruction): call ${DISPATCH} for it; the new worker gets the task's original request with it and takes the task over. Nothing to do (thanks, an acknowledgement, a remark): do not dispatch; answer in one sentence.`
+}
+
+/** What the Router reads when a live worker would not take a message it forwarded. */
+export function refusedFollowUp(name: string, title: string, reason: string): string {
+  return `Worker ${name} ("${title}") is still there but did not take the message: ${reason}. Do not dispatch it to another worker. Tell the person in one sentence and ask them to send it again in a moment.`
 }
 
 /** The request a lost task's new worker starts from: the task's original request, then the reply. */

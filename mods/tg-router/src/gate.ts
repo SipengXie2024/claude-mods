@@ -46,13 +46,18 @@ export function isPaneCommand(command: string): boolean {
   })
 }
 
+/** this mod's name: the origin of the prompts it submits and of the follow-ups it sends */
+export const PLUGIN = 'tg-router'
+
 /**
- * Whether a SendMessage is the Router model's own. magpie-tasks wakes a worker itself (a failed
- * acceptance, a diagnosis) with `$.session.send`, which reaches the hook as a SendMessage of the main
- * conversation with that plugin as the call's origin.
+ * Whether a SendMessage is the Router model's own. A plugin's `$.session.send` reaches the hook as a
+ * SendMessage of the main conversation with that plugin as the call's origin: magpie-tasks wakes a
+ * worker itself (a failed acceptance, a diagnosis), and this mod delivers a reply to a task's message
+ * from its prompt.submit hook, where the host does not skip this mod's own tool.call hook (checked
+ * with Claude Code 2.1.332).
  */
 export function routerSends(e: { tool: string; agentId?: string }, originPlugin: string | undefined): boolean {
-  return !e.agentId && e.tool === 'SendMessage' && originPlugin !== 'magpie-tasks'
+  return !e.agentId && e.tool === 'SendMessage' && originPlugin !== 'magpie-tasks' && originPlugin !== PLUGIN
 }
 
 export type GateInput = { tool: string; agentId?: string; command?: unknown; file_path?: unknown }

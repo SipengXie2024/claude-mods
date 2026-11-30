@@ -596,3 +596,23 @@ Probe hooks in the same session (/tmp/mt-e2e-qg8n), a second `claude-magpie` ses
 - Decision (the user chose it): sessions whose subagents magpie-tasks routes keep the code tool from those subagents. magpie-tasks publishes `$.state` `magpie-tasks.routesSubagents` (contract `mods/magpie-tasks/types/index.d.ts`), true while the role is router or architect; magpie-code-mode reads it in `isCodeModeEnabled`. A session-scoped `$.state` value was used because `$.env.set` also reaches every child process.
 - Rejected: treating calls whose origin is magpie-code-mode as a worker's in tg-router (fixes the Router gate only; magpie-tasks needs the specific agent for its file ranges); serialising code calls per session to publish the current caller (queues parallel workers and couples both plugins to code-mode's timing).
 - Check: `mods/magpie-tasks/e2e/e23-code-mode-worker.sh` (Router on Opus 5.5 with magpie-code-mode installed): the worker ran `echo E23-NATIVE-BASH-7731` with native Bash, made no code-mode call, nothing refused.
+
+## 2026-11-30 — Codex 子代理不再获得 `SendMessage`
+
+- 决定（用户要求）：跑在 Codex 模型（Magpie ID 以 `codex/` 开头）上的子代理不提供 `SendMessage`，它们常把结果用消息发给主代理，而不是写进最终回答。只对 Codex 系列生效；成员代理（teammate）和主对话保留这个工具。实现在 `mods/magpie-subagent-model`（v0.4.0）的 `tool.offer` 钩子，只在 Magpie 网关会话中启用。
+- 子代理的模型来源：`tool.offer` 只带 `agentId`，不带模型。钩子先查 `$.agent.list()` 的 `model`（引擎解析后的 ID，别名 `haiku → codex/gpt-6-astra` 也已解析）；Workflow 的 `agent()` 子代理不在这个列表里，于是同一插件的 `agent.spawn` 钩子对每个启动的子代理（包括 fork、resume 和 magpie-tasks 派发的工作者）记录 `next(e)` 返回的 `model`，作为第二个来源。
+- 插件引擎约束：钩子里把 `$` 传给的函数必须是文件顶层声明的函数（或绑定到函数的 const），在 `register` 内部定义的箭头函数会让模块加载失败（`claude plugin validate` 报 “$ is passed to … which is not a function declared at the top of this file”）。
+- 测量：`claude-magpie -p --model claude/claude-sonnet-5-5`（会话 `97c47869-2fbc-47ec-9089-687618ede610`）并行派发 `[model codex/gpt-6-luna]` 与 `[model claude/claude-haiku-5-5]` 两个子代理，各自用 `ToolSearch select:SendMessage` 尝试加载：Codex 子代理报告 `LISTED=no LOADED=no`，Haiku 子代理报告 `LISTED=yes LOADED=yes`，并成功发出消息。命令写在 `mods/magpie-subagent-model/.claude/skills/verify/SKILL.md` 第 5 步。
+
+## 2026-11-30 — tg-router：回复任务消息从未交到 worker，每条都开了新 worker
+
+- 现象：用户说"每次回复都会开一个 worker"。Router 会话 `c835fbdb`（11-26 至 11-30）里直接回复任务消息的 8 条（1574、1578、1583、1588、1593、1606、1620、1653）全部被判成"原来的 worker 已经不在了"并重新派发；同期 Router 用 `forward` 转交的 22 条全部送达。11-30 07:04 的 1653 回复的是 13 秒前刚派出、仍在运行的 worker 1651，结果 1651 和 1653 两个 worker 把同一个问题各查了一遍。tg-router 存储里 32 个任务有 14 个来自这条路径（全部在 11-14 之后）。
+- 根因：11-12 的 `83dc13e` 加了 `routerSends`：主循环的 SendMessage 除 magpie-tasks 发起的以外一律拒绝，要求改用 `forward`。tg-router 在 prompt.submit 钩子里用 `$.session.send` 转交回复，引擎用 SendMessage 工具执行它，并且会经过 tg-router 自己的 tool.call 钩子，`next.origin.plugin` 是 `tg-router`，于是被自己拒绝。`forward` 路径在 tg-router 的 tool.call 钩子内部发送，宿主跳过本插件的重入钩子，所以不受影响。单元测试把 `session.send` 整个替换掉，走不到这条规则。
+- 验证（Claude Code 2.1.332，claude-magpie，Haiku 5.5）：探针插件 `send-probe` 在 prompt.submit 里发送，自己的 tool.call 钩子看到 `origin.plugin="send-probe"` 并拒绝；同样的发送放进 `$.clock.after` 定时器则送达；给运行中和已答完的 worker 发送都返回 `isDelivered: true`。端到端：假频道服务器推送请求 878 和回复 879（`/tmp/claude-1000/.../scratchpad/e2e-router.sh`），旧版 tg-router 为 879 另开了 worker `tg-1-879`。
+- 修复：`routerSends` 不拦 tg-router 自己的发送；活着的 worker（`pending`/`running`/`waiting`/`idle`）拒收时隔 2 秒再试两次，仍拒收就告诉用户原因、不派新 worker；只有 worker 已结束且无法恢复时才交给 Router，由 Router 判断要不要派（感谢、评论之类直接回一句）。
+- 同时发现：magpie-tasks 从 11-25 起停用，tg-router 仍按 `ANTHROPIC_BASE_URL` 判断"magpie 模式"，给 worker 的说明里写"按 magpie-tasks 附加的任务规则做"，而规则从未附上。改为读 `$.state` `magpie-tasks.routesSubagents`。
+
+## 2026-11-30 — magpie-tasks 停用后，Router 的 worker 又拿到了 Code Mode
+
+- 11-27 的决定让 magpie-code-mode 避开 magpie-tasks 路由子代理的会话（`magpie-tasks.routesSubagents`），但 magpie-tasks 已停用，这个状态不再出现。Router 会话 `c835fbdb` 中 11-26、11-27 的 7 个 worker（1570–1598）在 Code Mode 脚本里调用 Bash，全部被 tg-router 当成 Router 自己干活拒绝；11-30 的端到端会话里 Haiku worker 同样如此。
+- 修复：tg-router 在 session.start 公布 `$.state` `tg-router.gatesMainLoop = true`，magpie-code-mode 读到它或 magpie-tasks 的状态都不给子代理 Code Mode。
