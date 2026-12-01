@@ -328,3 +328,83 @@ test('claude-magpie: forks inherit the main thread effective effort across auto-
   expect(statusRes.text).toContain('旁路同步强度: max')
 })
 
+
+test('claude-magpie: an expanded card stays until the session ends, and no automatic check runs under it', async ($, on) => {
+  mock.env(on, MAGPIE_ENV)
+  wireHost(on, { belowText: 'jev-band' })
+  let forkCalls = 0
+  on('model.fork', () => {
+    forkCalls += 1
+    return {
+      value: {
+        isAnswered: true,
+        text: `learn: 第 ${forkCalls} 条自动提醒。\ntag: Heads up\nexplain:\n**说明 ${forkCalls}**\n正文 ${forkCalls}。`,
+      },
+    }
+  })
+  on('prompt.submit', (_: any, e: any) => ({ text: e.text }))
+  on('turn.step', async function* (_: any, e: any) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn' }
+  })
+  const render = async () => collectText(await $.ui.render({ component: 'AbovePrompt', surface: 'terminal', props: ABOVE_MOUNT.props }))
+
+  await $.session.start({ cwd: '/tmp', isInteractive: true })
+  for await (const _ of $.turn.step({ index: 6, turnId: 't0', model: 'hakimi/gemini-4-neon' })) {}
+  await new Promise(r => setTimeout(r, 20))
+  expect(forkCalls).toBe(1)
+
+  // The inline explanation expands without a second fork.
+  const ui = await $.ui.mount(ABOVE_MOUNT)
+  await ui.press({ key: 'explain' })
+  await new Promise(r => setTimeout(r, 20))
+  await ui.unmount()
+  expect(await render()).toContain('说明 1')
+
+  // As Claude Code's own You should know plugin does: the card the person asked to read stays,
+  // and the checks wait while it is shown.
+  for (let turn = 1; turn <= 6; turn++) {
+    await $.prompt.submit({ text: `第 ${turn} 次提问`, origin: { kind: 'composer' } })
+    for await (const _ of $.turn.step({ index: 0, turnId: `t${turn}`, model: 'hakimi/gemini-4-neon' })) {}
+    for await (const _ of $.turn.step({ index: 6, turnId: `t${turn}`, model: 'hakimi/gemini-4-neon' })) {}
+    await new Promise(r => setTimeout(r, 20))
+    expect(await render()).toContain('说明 1')
+    expect(forkCalls).toBe(1)
+  }
+})
+
+test('protocol parser reads "none" wrapped in markdown marks or brackets, or followed by any punctuation, as no note', () => {
+  for (const reply of [
+    'learn: none — nothing worth interrupting for',
+    'learn: **none**',
+    'learn: *none*',
+    'learn: _none_',
+    'learn: (none)',
+    'learn: [none]',
+    'learn: （none）',
+    'learn: 【none】',
+    'learn: none…',
+    'learn: none -- nothing new',
+    'learn: `none`',
+    'learn: "**none**"',
+    'learn: None.',
+    'learn: **none** — nothing new',
+    'learn: none → keep going',
+  ]) {
+    expect(parseProposal(reply)).toEqual({ kind: 'none' })
+  }
+  expect(parseProposal('learn: None of the 12 tests cover the retry path.\ntag: Heads up')).toEqual({
+    kind: 'offer',
+    tag: 'Heads up',
+    line: 'None of the 12 tests cover the retry path.',
+    explanation: undefined,
+  })
+  for (const reply of ['learn: **None** of the 12 tests cover the retry path.', 'learn: (none) of the retries were logged.']) {
+    expect(parseProposal(reply).kind).toBe('offer')
+  }
+  expect(parseProposal('learn: Nonexistent key MAGPIE_TOKEN is read at startup.\ntag: Heads up')).toEqual({
+    kind: 'offer',
+    tag: 'Heads up',
+    line: 'Nonexistent key MAGPIE_TOKEN is read at startup.',
+    explanation: undefined,
+  })
+})

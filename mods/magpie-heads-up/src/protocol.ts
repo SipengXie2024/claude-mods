@@ -105,7 +105,12 @@ const LEARN_RE = /^learn\s*:\s*/i
 const TAG_RE = /^[\s>*_"'`]*tag[\s*_"'`]*(?::\s*|[-–—]\s+)/i
 const EXPLAIN_RE = /^explain\s*:\s*/i
 const HEADS_UP_RE = /^\W*heads[\s-]*up\W*$/i
-const NONE_RE = /^none\s*(?:[.!?()[\]:;,\-。！？]|$)/i
+// "none" alone, optionally wrapped in markdown marks or brackets and followed by
+// any punctuation or symbol ("**none**", "(none)", "（none）", "none — nothing new", "none…").
+// The closing marks are taken whole (a lookahead capture and its backreference
+// cannot backtrack), so a word after them keeps the line a note: "**None** of
+// the tests", like "None of the tests" and "Nonexistent", is not "none".
+const NONE_RE = /^[\s*_~([{<（【「《]*none(?=([*_~)\]}>）】」》]*))\1\s*(?:[\p{P}\p{S}]|$)/iu
 const INLINE_TAG_RE = /[.\s—–-]*\s*\**tag\**\s*:\s*\**\s*(heads[\s-]*up|you should know)\W*$/i
 
 function stripOuterQuotes(s: string): string {
