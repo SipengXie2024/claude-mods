@@ -1,12 +1,8 @@
 import { CHANNEL_PREFIX, DISPATCH, FORWARD, TERMINAL_CHAT } from './gate'
 import type { Task } from './tasks'
 
-/**
- * The first prompt of a worker: its rules, then the request as the person sent it. When magpie-tasks
- * routes the session's workers (`routed`) it gives the worker its working directory (open_project) and
- * the report lines that end each answer, so the brief leaves both to the task rules magpie-tasks appends.
- */
-export function workerBrief(title: string, request: string, terminal = false, routed = false): string {
+/** The first prompt of a worker: its rules, then the request as the person sent it. */
+export function workerBrief(title: string, request: string, terminal = false): string {
   const where = terminal
     ? `You are a worker for one task the person typed in the terminal of the Router session: "${title}".
 The person's original message is at the end of this prompt; read it, not only the title.
@@ -30,13 +26,9 @@ The person's original message is at the end of this prompt; read it, not only th
   If one is not about this task, do not work on it: put a line
   HANDBACK <its message_id>: <one-sentence reason>
   in your final answer. The host gives it back to the Router and removes the line.`
-  const isolation = routed
-    ? `- The task rules magpie-tasks appends below say where to change a project and which status lines
-  end each answer; follow them.`
-    : `- Before you edit a git repository that another task or a person may also be editing,
-  work in your own worktree and branch.`
   return `${where}
-${isolation}
+- Before you edit a git repository that another task or a person may also be editing,
+  work in your own worktree and branch.
 - Do the whole task and verify it. Report failures as failures.
 
 The original message:
@@ -70,8 +62,7 @@ Reply to the person in Chinese.
   dispatch for the message, whose title names them all; its worker handles each of them.
 - A message that continues a task below (a follow-up, a correction, an answer to the worker's or the host's
   question such as 整合 or 继续): call ${FORWARD} with chat_id "${TERMINAL_CHAT}", message_id "${messageId}" and that
-  task's worker name; the host delivers the message as typed, or carries it out when it answers the task's
-  open question. Tell the person the result in one sentence. Do not use SendMessage for it.
+  task's worker name; the host delivers the message as typed. Tell the person the result in one sentence. Do not use SendMessage for it.
   When it could continue more than one task below and the message does not say which, ask the person
   in one sentence which task it belongs to, naming the candidates.
 - Questions about panes or other sessions: answer with herdr or tmux commands.
@@ -82,7 +73,7 @@ ${list}`
 }
 
 
-/** A follow-up as the worker reads it; magpie-tasks reads the same two forms (its src/router.ts FOLLOW_UP). */
+/** A follow-up as the worker reads it. */
 export function followUp(messageId: number, body: string, terminal = false): string {
   return `${terminal ? '终端' : 'Telegram'} 追问（message_id=${messageId}）：\n${body}`
 }

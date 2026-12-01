@@ -1,4 +1,4 @@
-// Real `$.session.messages({ as: 'api' })` dumps from the magpie-tasks interface probe of
+// Real `$.session.messages({ as: 'api' })` dumps from the interface probe of
 // 2026-11-09 (run dir /tmp/magpie-probe-recheck-JQE9: a probe mod wrote out/NNN-*.json at each
 // turn.step index 0 and turn.complete), copied with the reminders that carry the person's instruction
 // files and personal context (CLAUDE.md, AGENTS.md, the memory index, the email) replaced by a one-line

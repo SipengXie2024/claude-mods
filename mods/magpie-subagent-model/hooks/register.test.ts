@@ -51,7 +51,7 @@ const compose = async (
   return out.sections as PromptComposeSection[]
 }
 
-const createHarness = (env: Record<string, string>, flagSettings?: unknown, agents: any[] = [], states: Record<string, unknown> = {}) => {
+const createHarness = (env: Record<string, string>, flagSettings?: unknown, agents: any[] = []) => {
   const hooks: Record<string, any> = {}
   const on: any = (event: string, matcherOrHook: any, hook?: any) => {
     hooks[hook ? `${event}:${matcherOrHook.tool}` : event] = hook ?? matcherOrHook
@@ -62,7 +62,6 @@ const createHarness = (env: Record<string, string>, flagSettings?: unknown, agen
     env: { get: async (k: string) => env[k] },
     settings: { read: async () => flagSettings },
     agent: { list: async () => agents },
-    state: { get: async ({ plugin, key }: { plugin: string; key: string }) => ({ value: states[`${plugin}.${key}`] }) },
   }
 
   const spawn = async (e: Record<string, unknown>, returnedAgentId = 'agent-1') => {
@@ -181,10 +180,9 @@ test('claude-magpie: [model ...] strips directive and overrides model; an Agent 
   // The definition carries the level, so no step is rewritten.
   expect((await h.step({ agentId: 'agent-ops', effort: 'medium' })).effort).toBe('medium')
 
-  // No line, a fork or a magpie-tasks brief leaves the call alone.
+  // No line or a fork leaves the call alone.
   expect((await h.call({ prompt: 'Check server status.' })).effort).toBeUndefined()
   expect((await h.call({ prompt, subagent_type: 'fork' })).effort).toBeUndefined()
-  expect((await h.call({ prompt: `[magpie-tasks task=t1 role=executor rule=r1 rules=v1 model=codex/gpt-6.2-astra effort=high]\n${prompt}` })).effort).toBeUndefined()
 })
 
 test('claude-magpie: a level the Agent call names itself stands, and its [effort ...] line follows it', async () => {
@@ -239,20 +237,6 @@ test('claude-magpie: a spawn no Agent call carried the level for is pinned on tu
   // A Codex subagent from an Agent call gets its level as the call's effort parameter.
   expect((await h.call({ prompt: '[model codex/gpt-6.2-astra]\n[effort max]\nDo work.', model: 'opus' })).effort).toBe('max')
   expect((await h.call({ prompt: '[effort low]\nList the files.', model: 'haiku' })).effort).toBe('low')
-})
-
-test('claude-magpie: under magpie-tasks routing the effort is left to that plugin', async () => {
-  const h = createHarness(
-    { ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY, CLAUDE_CODE_MODEL_CAPABILITIES: SAMPLE_CAPS },
-    undefined,
-    [],
-    { 'magpie-tasks.routesSubagents': true },
-  )
-  // An architect's brief before magpie-tasks adds its marker.
-  const prompt = '[model codex/gpt-6.2-astra]\n[effort high]\nDo work.'
-  expect((await h.call({ prompt })).effort).toBeUndefined()
-  await h.spawn({ prompt: '[model claude/claude-sonnet-5-5]\n[effort high]\nDo work.' }, 'routed-sonnet')
-  expect((await h.step({ agentId: 'routed-sonnet', effort: 'low' })).effort).toBe('low')
 })
 
 test('claude-magpie: [model: claude/claude-opus-5-5] resolves [1m] variant from picker', async () => {
@@ -315,7 +299,7 @@ test('claude-magpie: a Workflow agent() is routed by its [model ...] and [effort
   expect(plain.forwarded.prompt).toBe('Review.')
 })
 
-test('claude-magpie: fork, resume, and magpie-tasks briefs are untouched', async () => {
+test('claude-magpie: fork and resume are untouched', async () => {
   const h = createHarness({
     ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY,
     CLAUDE_CODE_MODEL_CAPABILITIES: SAMPLE_CAPS,
@@ -324,9 +308,6 @@ test('claude-magpie: fork, resume, and magpie-tasks briefs are untouched', async
 
   expect((await h.spawn({ prompt, fork: true })).forwarded.model).toBeUndefined()
   expect((await h.spawn({ prompt, resume: { agentId: 'agent-123' } })).forwarded.model).toBeUndefined()
-
-  const mtPrompt = '[magpie-tasks task=t1 role=executor rule=r1 rules=v1 model=codex/gpt-6.2-astra effort=high]\n[model codex/gpt-6.2-astra]\nDo work.'
-  expect((await h.spawn({ prompt: mtPrompt })).forwarded.model).toBeUndefined()
 })
 
 test('claude-magpie: prompt without directives passes through unchanged', async () => {

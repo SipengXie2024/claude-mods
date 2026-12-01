@@ -31,8 +31,6 @@ interface World {
   refuseNext: number
   /** worker names whose loop has ended: the agent list says `completed` */
   ended: Set<string>
-  /** magpie-tasks takes the follow-up as an answer to the task's open question and tells the person this */
-  handled?: string
   /** a hook beneath refuses every spawn */
   denySpawn: boolean
   /** prompts that reached the core: the Router's input */
@@ -59,7 +57,6 @@ function world(on: On, o: { token?: boolean; magpie?: boolean } = {}): World {
   }))
   on('session.send', ($, e) => {
     w.sendsToAgents.push(e)
-    if (w.handled !== undefined) return { isDelivered: false as const, reason: `magpie-tasks answered a decision: ${w.handled}` }
     if (w.refuseNext > 0) return (w.refuseNext--, { isDelivered: false as const, reason: 'is already being resumed, so this message was not delivered' })
     return w.deliver ? { isDelivered: true as const } : { isDelivered: false as const, reason: 'no agent by that id' }
   })
@@ -687,8 +684,6 @@ describe('the Router does no work', () => {
       { tool: 'Bash', command: 'tmux list-panes && tmux capture-pane -p -t 2' },
       { tool: 'mcp__tg-channel__reply', chat_id: '1', text: 'hi' },
       { tool: 'Read', file_path: `${STATE}/inbox/photo.jpg` },
-      // magpie-tasks' list of the session's agents: the Router asks it before it says what runs
-      { tool: 'mcp__magpie-tasks__session_agents' },
     ]) {
       const r = await $.tool.call(call as never)
       expect(r.deny).toBe(undefined)
@@ -704,18 +699,6 @@ describe('the Router does no work', () => {
     expect(d.deny).toContain('只给 Router 用')
   })
 })
-
-// magpie-tasks as it publishes the Router's session: it routes and gates the workers.
-const MAGPIE_TASKS_ROUTING = {
-  name: 'magpie-tasks',
-  register(on: On) {
-    on('session.start', async ($, e, next) => {
-      const r = await next(e)
-      await $.state.set({ plugin: 'magpie-tasks', key: 'routesSubagents' }, true)
-      return r
-    })
-  },
-}
 
 describe('messages typed in the terminal', () => {
   const COMPOSER = { kind: 'composer' as const }
@@ -770,46 +753,31 @@ describe('messages typed in the terminal', () => {
     expect(Object.keys(w.schemas['dispatch']!.properties)).toEqual(['chat_id', 'message_id', 'title', 'ack'])
     await typed($, '用 Sonnet 看看这个报错')
     const id = terminalId(w)
-    expect(w.routed.at(-1)!.context!.join('\n')).not.toContain('[tg-router terminal message_id=')
-    const refused = await $.tool.call({ tool: DISPATCH, chat_id: 'tui', message_id: id, title: '看报错', ack: '收到。', model: 'claude/claude-sonnet-5-5', model_reason: '用 Sonnet 看看这个报错' } as never)
+    const refused = await $.tool.call({ tool: DISPATCH, chat_id: 'tui', message_id: id, title: '看报错', ack: '收到。', model: 'claude/claude-sonnet-5-5' } as never)
     expect(refused.deny).toContain('只在 claude-magpie 下可用')
     expect(w.spawns.length).toBe(0)
     await $.tool.call({ tool: DISPATCH, chat_id: 'tui', message_id: id, title: '看报错', ack: '收到。' } as never)
     expect(w.spawns[0]!.model).toBe('opus')
   })
 
-  test('under claude-magpie each typed message carries its message_id for magpie-tasks, and a named model goes with its reason', { plugins: [MAGPIE_TASKS_ROUTING] }, async ($, on) => {
+  test('under claude-magpie a named model travels first in the brief and the worker starts without a fixed model', async ($, on) => {
     const w = world(on, { magpie: true })
     await $.session.start({ cwd: '/home/u', surface: null, isInteractive: true })
-    expect(Object.keys(w.schemas['dispatch']!.properties)).toEqual(['chat_id', 'message_id', 'title', 'ack', 'model', 'model_reason'])
+    expect(Object.keys(w.schemas['dispatch']!.properties)).toEqual(['chat_id', 'message_id', 'title', 'ack', 'model'])
     await typed($, '用 Sonnet 看看这个报错')
-    const first = terminalId(w)
-    expect(w.routed.at(-1)!.context).toContain(`[tg-router terminal message_id=${first}]`)
-    await typed($, '再看看测试')
-    const second = terminalId(w)
-    expect(second).not.toBe(first)
-    expect(w.routed.at(-1)!.context).toContain(`[tg-router terminal message_id=${second}]`)
-    await $.tool.call({ tool: DISPATCH, chat_id: 'tui', message_id: first, title: '看报错', ack: '收到。', model: 'claude/claude-sonnet-5-5', model_reason: '用 Sonnet 看看这个报错' } as never)
-    // The Agent input takes only aliases, so the named model travels in the brief for magpie-tasks.
+    await $.tool.call({ tool: DISPATCH, chat_id: 'tui', message_id: terminalId(w), title: '看报错', ack: '收到。', model: 'claude/claude-sonnet-5-5' } as never)
+    // The Agent input takes only aliases, so the named model travels in the brief.
     expect(w.spawns[0]!.model).toBe(undefined)
-    expect(w.spawns[0]!.prompt).toContain('[model claude/claude-sonnet-5-5]\n[model-reason user: 用 Sonnet 看看这个报错]')
-    expect(w.spawns[0]!.prompt).toContain('[magpie-tasks-request daily chat=tui')
-    expect(w.spawns[0]!.prompt).toContain('The task rules magpie-tasks appends below')
-  })
-
-  test('under claude-magpie without magpie-tasks a named model still travels in the brief, and no task rules are promised', async ($, on) => {
-    const w = world(on, { magpie: true })
-    await $.session.start({ cwd: '/home/u', surface: null, isInteractive: true })
-    await typed($, '用 Sonnet 看看这个报错')
-    await $.tool.call({ tool: DISPATCH, chat_id: 'tui', message_id: terminalId(w), title: '看报错', ack: '收到。', model: 'claude/claude-sonnet-5-5', model_reason: '用 Sonnet 看看这个报错' } as never)
     const brief = w.spawns[0]!.prompt as string
     expect(brief.startsWith('[model claude/claude-sonnet-5-5]\nYou are a worker')).toBe(true)
-    expect(brief).not.toContain('magpie-tasks')
     expect(brief).toContain('work in your own worktree and branch')
+    await typed($, '再看看测试')
+    await $.tool.call({ tool: DISPATCH, chat_id: 'tui', message_id: terminalId(w), title: '看测试', ack: '收到。' } as never)
+    expect((w.spawns[1]!.prompt as string).startsWith('You are a worker')).toBe(true)
   })
 })
 
-describe('terminal follow-ups, open questions and restarts', () => {
+describe('terminal follow-ups and restarts', () => {
   const COMPOSER = { kind: 'composer' as const }
   const typed = async ($: any, text: string) => $.prompt.submit({ text, wait: false, origin: COMPOSER })
   const terminalId = (w: World) => /message_id "(\d+)"/.exec(w.routed.at(-1)!.context!.join('\n'))![1]!
@@ -846,28 +814,6 @@ describe('terminal follow-ups, open questions and restarts', () => {
     expect(w.sendsToAgents.length).toBe(0)
     const other = await $.tool.call({ tool: 'SendMessage', to: 'someone-else', message: 'hi', summary: 's' } as never)
     expect(other.deny).toBeUndefined()
-  })
-
-  test('words magpie-tasks takes as the answer to the open question are handled, not lost, on both paths', async ($, on) => {
-    const w = world(on, { magpie: true })
-    on('fs.exists', () => ({ value: false })) // magpie-tasks has written no index yet
-    const worker = await answeredTerminal($, w)
-    w.handled = '好的，正在整合，结果会单独报告。'
-    await typed($, '整合')
-    const r = await $.tool.call({ tool: FORWARD, chat_id: 'tui', message_id: terminalId(w), worker } as never)
-    expect(JSON.stringify(r)).toContain('took this message as the person\'s answer')
-    expect(JSON.stringify(r)).toContain('好的，正在整合')
-    // the task is not lost: a later follow-up still goes to its worker
-    w.handled = undefined
-    await typed($, '再看一下')
-    const again = await $.tool.call({ tool: FORWARD, chat_id: 'tui', message_id: terminalId(w), worker } as never)
-    expect(JSON.stringify(again)).toContain(`已转给 worker ${worker}`)
-    // a Telegram reply to the task's ack
-    await dispatched($, w) // the ack is message 500
-    w.handled = '好的，不整合；改动保留在工作副本。'
-    const reply = await $.prompt.submit({ text: REPLY('920', '500', '不整合'), wait: false, origin: CHANNEL })
-    expect(reply.drop).toContain('不整合；改动保留')
-    expect(sends(w).some((c) => String(c.body.text).includes('原来的 worker 已经不在'))).toBe(false)
   })
 
   const restored = (agentId: string, name: string) => `<task-notification>\n<task-id>${agentId}</task-id>\n<status>stopped</status>\n<summary>Background agent "Resuming agent ${name}" didn't finish before the previous session ended</summary>\n<note>No completion record was found for it after it was re-dispatched via SendMessage in the previous session.</note>\n</task-notification>`

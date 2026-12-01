@@ -15,8 +15,7 @@ import { EFFORT_LEVELS, renderRoutingTable, type EffortLevel } from '../src/rout
 //    serves both. A spawn no Agent call carried the level for (a Workflow
 //    `agent()`, a plugin's own `$.agent.spawn`) is reached only at
 //    `agent.spawn`, so its line is enforced on `turn.step` instead, except on
-//    a Codex model; the hint asks for `agent()`'s own `effort` option. Under
-//    magpie-tasks the effort is that plugin's.
+//    a Codex model; the hint asks for `agent()`'s own `effort` option.
 // Native Claude Code sessions are untouched.
 //
 // Under claude-magpie the aliases `opus`, `sonnet`, `haiku` and `fable` resolve
@@ -36,7 +35,6 @@ export const DEFAULT_MAGPIE_GATEWAY = 'http://127.0.0.1:3425'
 
 const MODEL_LINE = /^[ \t]*\[model(?::|\s+)\s*([A-Za-z0-9][A-Za-z0-9._/-]*(?:\[1m\])?)\s*\][ \t]*$/m
 const EFFORT_LINE = /^[ \t]*\[effort(?::|\s+)\s*([A-Za-z0-9._-]+)\s*\][ \t]*$/mi
-const MAGPIE_TASKS_MARKER = /^\[magpie-tasks\s+task=/
 const ONE_M = /\[1m\]$/i
 const CODEX_MODEL = /^codex\//i
 export const SEND_MESSAGE_TOOL = 'SendMessage'
@@ -296,17 +294,6 @@ async function tierModel($: EngineInterface, model: string | undefined): Promise
   return (await readTierMap($))[tier as (typeof TIERS)[number]] ?? model
 }
 
-declare module 'claude-code' {
-  interface PluginState {
-    'magpie-tasks': { routesSubagents: boolean }
-  }
-}
-
-/** magpie-tasks routes this session's subagents and sets the effort of each of their steps itself. */
-async function routedByMagpieTasks($: EngineInterface): Promise<boolean> {
-  return (await $.state.get({ plugin: 'magpie-tasks', key: 'routesSubagents' })).value === true
-}
-
 /** A Codex subagent (teammates excluded): the engine's record names the resolved ID, a Workflow agent has none and uses the spawn's. */
 async function isCodexSubagent($: EngineInterface, agentId: string, agentModels: Map<string, string>): Promise<boolean> {
   const info = (await $.agent.list()).find(a => a.id === agentId)
@@ -321,7 +308,7 @@ async function isCodexSubagent($: EngineInterface, agentId: string, agentModels:
  * `turn.step` in `agentEfforts`, except on a Codex model, whose prompt cache
  * is kept per effort: Claude Code's progress-summary forks of the subagent do
  * not pass `turn.step`, so a pinned level would make each of them recompute
- * the conversation uncached. Under magpie-tasks the effort is that plugin's.
+ * the conversation uncached.
  */
 async function routeSpawn(
   $: EngineInterface,
@@ -333,7 +320,7 @@ async function routeSpawn(
   // A fork always inherits the parent's model and a resume keeps its content.
   // A workflow agent's prompt and model rewrites apply (Claude Code 2.1.332).
   if (e.fork || e.resume !== undefined) return next(e)
-  if (typeof e.prompt !== 'string' || MAGPIE_TASKS_MARKER.test(e.prompt.trimStart())) return next(e)
+  if (typeof e.prompt !== 'string') return next(e)
 
   const modelDir = parseModelDirective(e.prompt)
   const promptAfterModel = modelDir ? modelDir.prompt : e.prompt
@@ -369,7 +356,7 @@ async function routeSpawn(
     const named = nextModel !== undefined ? await tierModel($, nextModel) : undefined
     const effort = clampEffortForModel(effortDir.effort, named, catalog.maxEffort)
     nextPrompt = replaceEffortLine(nextPrompt, effort)
-    if (!viaCall && !isCodexModel(named ?? e.parentModel) && !(await routedByMagpieTasks($))) pinnedEffort = effort
+    if (!viaCall && !isCodexModel(named ?? e.parentModel)) pinnedEffort = effort
   }
 
   const res = await next({
@@ -414,8 +401,8 @@ export const register: Register = (on, options) => {
     if (!isMagpieGateway(baseUrl, configuredGateway)) return next(e)
 
     const res = await routeSpawn($, e, next, agentEfforts, levelCalls)
-    // Every subagent's model, also of the forks, resumes and magpie-tasks
-    // workers this hook does not route, for the SendMessage offer.
+    // Every subagent's model, also of the forks and resumes this hook does
+    // not route, for the SendMessage offer.
     if (!e.isTeammate && res && 'agentId' in res && typeof res.agentId === 'string' && res.agentId !== '') {
       agentModels.set(res.agentId, res.model)
     }
@@ -428,9 +415,8 @@ export const register: Register = (on, options) => {
   // the line is set to it, so JEV reads the level the definition carries. An
   // unknown level is left to agent.spawn, which refuses it.
   on('tool.call', { tool: AGENT_TOOL }, async ($, e, next) => {
-    if (typeof e.prompt !== 'string' || e.subagent_type === 'fork' || MAGPIE_TASKS_MARKER.test(e.prompt.trimStart())) return next(e)
+    if (typeof e.prompt !== 'string' || e.subagent_type === 'fork') return next(e)
     if (!isMagpieGateway(await $.env.get('ANTHROPIC_BASE_URL'), configuredGateway)) return next(e)
-    if (await routedByMagpieTasks($)) return next(e)
     const modelDir = parseModelDirective(e.prompt)
     const effortDir = parseEffortDirective(modelDir ? modelDir.prompt : e.prompt)
     if (effortDir === null || !effortDir.ok) return next(e)
@@ -466,6 +452,7 @@ export const register: Register = (on, options) => {
   on('session.end', ($, e, next) => {
     agentEfforts.clear()
     agentModels.clear()
+    levelCalls.clear()
     return next(e)
   })
 }

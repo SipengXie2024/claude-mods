@@ -2,8 +2,8 @@
  * Jev's view of a conversation: the messages a person and the agent exchanged,
  * rebuilt on every ask from Claude Code's own context
  * (`$.session.messages({ as: 'api' })`, a subagent's with its agentId), so it
- * follows Claude Code's compaction. Rules measured on 2026-11-09
- * (.planning/research/magpie-tasks-interface-probes-2026-11-09.md, api-messages):
+ * follows Claude Code's compaction. Rules measured on 2026-11-09 with a probe
+ * mod that dumped each view (tests/api-messages.ts):
  *
  * Kept, in order, one Jev message per item:
  * - the compaction summary (first block of the first message), without the
@@ -209,12 +209,4 @@ export function withPrompt(dialogue: readonly JevMessage[], prompt: string): Jev
 export function latestUserText(dialogue: readonly JevMessage[]): string {
   for (let i = dialogue.length - 1; i >= 0; i--) if (dialogue[i]!.role === 'user') return dialogue[i]!.content;
   return '';
-}
-
-/** The marker magpie-tasks writes as the first line of a brief it routes: JEV leaves such a subagent's effort alone. */
-const MAGPIE_TASKS_MARKER = /^\[magpie-tasks task=[^\]\s]+[^\]\n]*\]/;
-
-/** A subagent's brief (the first user message of its view) opens with the magpie-tasks marker; the string quoted elsewhere is not one. */
-export function isMagpieTask(brief: string): boolean {
-  return MAGPIE_TASKS_MARKER.test(brief.trimStart());
 }

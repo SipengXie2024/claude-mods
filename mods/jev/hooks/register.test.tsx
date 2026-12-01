@@ -1183,41 +1183,6 @@ describe('subagents', () => {
     await $.tool.call({ tool: 'Bash', command: 'npm test', ...agent } as any)
     expect(rows(w, 'check').map((r) => r.outcome)).toEqual(['first-failure', 'repeat-failure'])
   })
-
-  test('a subagent whose brief opens with the magpie-tasks marker is left alone: no Jev ask, its effort as sent, no /effort pin, one skip row per run', async ($, on) => {
-    const conversation: Array<{ role: 'user' | 'assistant'; text: string }> = [{ role: 'user', text: '[magpie-tasks task=t-7 role=implementer rule=code-main rules=3 model=claude-opus-5-5 effort=high]\nImplement the parser fix described below.' }]
-    const w = world(on, { agentRows: { 'agent-m': conversation } })
-    const agent = { agentId: 'agent-m' }
-    await step($, 0, 'low', agent)
-    await step($, 1, 'xhigh', agent)
-    w.fail = true
-    await $.tool.call({ tool: 'Bash', command: 'npm test', ...agent } as any)
-    await complete($, 'agent-m')
-    conversation.push({ role: 'assistant', text: 'done' }, { role: 'user', text: 'also update the README' })
-    await step($, 0, 'medium', { ...agent, turnId: 'turn-2' })
-    expect(sent(w)).toEqual(['low', 'xhigh', 'medium'])
-    expect(w.asks).toHaveLength(0)
-    expect(rows(w, 'skip')).toEqual([
-      expect.objectContaining({ agent: 'agent-m', reason: 'magpie-tasks', step: 0, turnId: 'turn-1', model: OPUS }),
-      expect.objectContaining({ agent: 'agent-m', reason: 'magpie-tasks', step: 0, turnId: 'turn-2' }),
-    ])
-    expect(rows(w, 'check')).toHaveLength(0)
-    expect(rows(w, 'outcome')).toHaveLength(0)
-    // The main loop is still routed: the subagent's changing effort was no /effort.
-    await submit($, 'fix the crash in parser.ts')
-    await step($, 0, 'xhigh')
-    expect(rows(w, 'step').at(-1)).toMatchObject({ agent: 'main', source: 'jev', effort: 'high' })
-  })
-
-  test('a brief that only quotes the magpie-tasks marker is routed as any other', async ($, on) => {
-    const brief = 'Reply with the single word PONG. (Background for you: our task scheduler marks the briefs it sends with a first line such as [magpie-tasks task=<id>]; this brief does not come from it.)'
-    const w = world(on, { agentRows: { 'agent-q': [{ role: 'user', text: brief }] } })
-    await step($, 0, 'xhigh', { agentId: 'agent-q' })
-    expect(rows(w, 'skip')).toHaveLength(0)
-    expect(w.asks).toHaveLength(1)
-    expect(w.asks[0]!.input).toEqual([{ role: 'user', content: brief }])
-    expect(rows(w, 'step')).toEqual([expect.objectContaining({ agent: 'agent-q', source: 'jev', effort: 'high' })])
-  })
 })
 
 describe('Jev context', () => {
@@ -1231,7 +1196,7 @@ describe('Jev context', () => {
     expect(w.asks[0]!.input.at(-2)).toEqual({ role: 'assistant', content: mainBeforeChannel.answer })
   })
 
-  /** A plugin that appends a note to the conversation when its `AppendNote` tool is called, as context-memory and magpie-tasks do. */
+  /** A plugin that appends a note to the conversation when its `AppendNote` tool is called, as context-memory does. */
   const noteWriter = {
     name: 'note-writer',
     register: ((on) => {
@@ -1337,22 +1302,6 @@ describe('band above the prompt', () => {
     expect(await bandText($)).toBe('Fable 5.1 (1M)')
   })
 
-  test('a subagent magpie-tasks routes is passed on, on any model: while it runs, after it ends and when it is resumed', async ($, on) => {
-    const brief = '[magpie-tasks task=d-7 role=executor rule=daily-default rules=routing-rules.v5 model=claude/claude-opus-5-5 effort=medium]\nLog in to codex on the Mac.'
-    const w = world(on, { agentRows: { 'agent-m': [{ role: 'user', text: brief }], 'agent-s': [{ role: 'user', text: brief }] } })
-    await step($, 0, 'medium', { agentId: 'agent-m', model: 'claude/claude-opus-5-5' })
-    expect(await bandText($, { agentId: 'agent-m' })).toBe('engine')
-    await complete($, 'agent-m')
-    expect(await bandText($, { agentId: 'agent-m' })).toBe('engine')
-    await step($, 0, 'high', { agentId: 'agent-m', turnId: 'turn-2', model: 'claude/claude-opus-5-5' })
-    expect(await bandText($, { agentId: 'agent-m' })).toBe('engine')
-    await step($, 0, 'high', { agentId: 'agent-s', model: 'claude/claude-sonnet-5-5' })
-    expect(await bandText($, { agentId: 'agent-s' })).toBe('engine')
-    expect(sent(w)).toEqual(['medium', 'high', 'high'])
-    expect(w.invalidates).toBe(0)
-    expect(await bandText($)).toBe('Opus 5.5')
-  })
-
   test('a finished subagent keeps its line, marked done; an unknown agent gets the engine\'s', async ($, on) => {
     const w = world(on, { agentRows: BRIEF })
     await step($, 0, 'xhigh', { agentId: 'agent-7' })
@@ -1430,20 +1379,6 @@ describe('task continuation', () => {
     await submit($, '再补一句 bun 的装法')
     await step($, 0)
     expect(sent(w)).toEqual(['high', 'high'])
-  })
-
-  test('magpie-tasks\' relay prompt changes nothing: no Jev ask, no prompt row, and the next message continues the record the last prompt left', async ($, on) => {
-    const w = world(on, { jev: reads(0.9), store: record('xhigh') })
-    turn(w)
-    await $.prompt.submit({ text: '[magpie-tasks spawn req-42]', wait: false, origin: { kind: 'plugin', name: 'magpie-tasks' } })
-    expect(w.asks).toHaveLength(0)
-    expect(rows(w, 'prompt')).toHaveLength(0)
-    await submit($, '再看看第三个函数')
-    await step($, 0)
-    expect(sent(w)).toEqual(['xhigh'])
-    // The record the relay left alone: the person's message is the session's fourth prompt, on the task that reached xhigh.
-    expect(rows(w, 'prompt').at(-1)).toMatchObject({ prompt: 4, origin: 'sdk' })
-    expect(rows(w, 'prompt').at(-1)!.reasons).toContain('same task (0.90) → stays at xhigh')
   })
 
   test('on Mythos a level carried into the next prompt becomes the task\'s level for the prompts after it', async ($, on) => {

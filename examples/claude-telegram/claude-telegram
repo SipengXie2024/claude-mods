@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # The only Claude session allowed to talk to Telegram, run as a Router under
 # claude-magpie: each request goes to a background worker (mods/tg-router), a
-# reply to any message of a request reaches that request's worker, and the
-# magpie-tasks plugin routes each worker's model and hands long tasks to their
-# architect sessions.
+# reply to any message of a request reaches that request's worker.
 # Telegram allows one poller per bot token, and every new channel server kills
 # the previous one. The token lives only in telegram-live/, so ordinary
 # sessions (which use the default channels/telegram/ dir) exit at startup
@@ -15,18 +13,15 @@
 #   channels/telegram/, which holds no token, and exits at startup.
 # - TELEGRAM_STATE_DIR reaches the channel server alone, through the MCP
 #   config's env; tg-router reads the same folder as TG_ROUTER_STATE_DIR.
-# - MAGPIE_TASKS_ROLE=router makes magpie-tasks treat this session as the
-#   Router rather than a long-task window.
 # - The Router runs on Opus 5.5 (Magpie's default model is Astra) at low effort:
 #   it only routes and talks, long input and short output, as DeepSeek's
 #   Super-agent article found for its Router layer. JEV_MAIN_EFFORT makes JEV
 #   keep the main loop at that level (no Jev ask, no raise); a /effort typed in
-#   the pane still wins. Workers get their own model and effort from magpie-tasks.
+#   the pane still wins.
 cd "$HOME" || exit 1
 CLAUDE_MODS="${CLAUDE_MODS:-$HOME/claude-mods}"
 CHANNEL_DIR="$CLAUDE_MODS/examples/claude-telegram/tg-channel"
 LIVE="$HOME/.claude/channels/telegram-live"
-export MAGPIE_TASKS_ROLE=router
 export TG_ROUTER_STATE_DIR="$LIVE"
 export JEV_MAIN_EFFORT=low
 # Claude Code asks for a one-line progress summary of each background worker about every 30 s, each

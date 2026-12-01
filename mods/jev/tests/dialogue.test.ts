@@ -1,5 +1,5 @@
 import assert, { test } from './assert';
-import { isMagpieTask, jevDialogue, latestUserText, unwrapChannel, withPrompt, type JevMessage } from '../src/dialogue';
+import { jevDialogue, latestUserText, unwrapChannel, withPrompt, type JevMessage } from '../src/dialogue';
 import { mainAfterCompaction, mainAfterInterruptStep0, mainBeforeChannel, mainBeforeInterrupt, mainChannelStep0, mainInterruptedComplete, mainInterruptedStep0, subBeforeMessage, subResumedComplete, subResumedStep0, subRunningMessage } from './api-messages';
 
 const ALL = { mainBeforeChannel, mainChannelStep0, mainAfterCompaction, subResumedStep0, subResumedComplete, subBeforeMessage, subRunningMessage, mainBeforeInterrupt, mainInterruptedStep0, mainInterruptedComplete, mainAfterInterruptStep0 };
@@ -108,14 +108,7 @@ test('withPrompt adds the prompt once, trimmed; an empty prompt adds nothing', (
   assert.equal(latestUserText([]), '');
 });
 
-test('the magpie-tasks marker opens a brief: quoted anywhere else it is not one; a channel wrapper unwraps to its body', () => {
-  assert.equal(isMagpieTask('[magpie-tasks task=t1 role=implementer rule=code-main rules=3 model=claude-opus-5-5 effort=high]\nImplement the parser.'), true);
-  assert.equal(isMagpieTask('\n  [magpie-tasks task=t1] fix it'), true);
-  assert.equal(isMagpieTask('Implement the parser.\n\n[magpie-tasks task=t1]'), false);
-  assert.equal(isMagpieTask('Review mods/jev/src/dialogue.ts: does it skip briefs that carry `[magpie-tasks task=`? Report file:line.'), false);
-  assert.equal(isMagpieTask('[magpie-tasks task=]'), false);
-  assert.equal(isMagpieTask('magpie-tasks task=t1'), false);
-  assert.equal(isMagpieTask('Run the Bash command `echo chk-sub-321`'), false);
+test('a channel wrapper unwraps to its body', () => {
   assert.equal(unwrapChannel('<channel source="plugin:telegram:telegram" chat_id="1" message_id="2" user="u" ts="2026-10-26T00:00:00.000Z">\n不对，还是报错\n</channel>'), '不对，还是报错');
   assert.equal(unwrapChannel('不对'), '不对');
 });

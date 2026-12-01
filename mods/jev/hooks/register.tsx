@@ -1,7 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 import { applyPolicyConfig, keyFilePath, modConfig, parseEnvFile, type ModConfig } from '../src/config'
 import { checkId, editPlan, editTargets, type EditTarget } from '../src/describe'
-import { isMagpieTask, jevDialogue, latestUserText, unwrapChannel, withPrompt, type ApiMessage } from '../src/dialogue'
+import { jevDialogue, latestUserText, unwrapChannel, withPrompt, type ApiMessage } from '../src/dialogue'
 import { clampEffort, describeBounds, effortAuto, effortTag, isEffort, maxEffort, rank, shift, type Effort } from '../src/effort'
 import { JevClient, type JevIo } from '../src/jev'
 import { Ladder } from '../src/ladder'
@@ -18,10 +18,9 @@ import type { EffortDecision, TaskProfile } from '../src/types'
  * Claude Code holds it (src/dialogue.ts), newest message last, and answers the
  * task and follow-up questions in one request. `turn.step` sends that level on
  * every request of the turn; a subagent's run is decided at its first request
- * from its newest message (its brief, or the message that resumed it), and a
- * subagent whose brief opens with the magpie-tasks marker is left alone, as
- * is magpie-tasks' relay prompt. Notes other plugins append are recorded
- * (`session.append`) and kept out of Jev's view.
+ * from its newest message (its brief, or the message that resumed it). Notes
+ * other plugins append are recorded (`session.append`) and kept out of Jev's
+ * view.
  * `tool.call` feeds each check's exit code to the ladder: a check that fails
  * again after the model changed code and still fails when the turn ends starts
  * the next prompt that continues the work, or the subagent's next run, one
@@ -32,9 +31,7 @@ import type { EffortDecision, TaskProfile } from '../src/types'
  * a /effort the person runs still wins. Any failure leaves the
  * request as the engine made it. The band above the prompt names the model
  * of the loop whose transcript is in view (the main conversation, or the
- * subagent opened from the tasks list) and that loop's effort trail; for a
- * subagent magpie-tasks routes it passes the band on to that plugin, which
- * sets the subagent's effort and draws its line.
+ * subagent opened from the tasks list) and that loop's effort trail.
  */
 
 type $ = EngineInterface
@@ -62,16 +59,12 @@ const STORE_SESSIONS = 200
 const BAND_AGENTS = 64
 /** Subagents whose open checks are kept for their next run, at most. */
 const HELD_AGENTS = 64
-/** Subagent ids whose brief was read for the magpie-tasks marker, kept at most; a dropped one is read again at its next request. */
-const OWNER_AGENTS = 256
 /** Why Jev is off although a key was configured: the key file could not be read. */
 const KEY_FILE_UNREADABLE = 'key file unreadable'
 /** Why Jev is off: .env names JEV_API_KEY, a key of the service jev-opus used before, and no JEV_API_KEY_FILE. */
 const STALE_KEY = 'JEV_API_KEY is not read'
 /** Notes other plugins appended, kept at most: Jev's view drops them by their text. */
 const NOTES_KEPT = 500
-/** A magpie-tasks relay prompt: that plugin drops it and starts a subagent; it is no one's prompt. */
-const MAGPIE_TASKS_RELAY = '[magpie-tasks spawn '
 
 /** What one turn did, for its outcome row. */
 interface Tally {
@@ -104,8 +97,6 @@ interface Loop {
   /** what starts the next turn (main only): a decided prompt, a continuation, or a slash command */
   next: { kind: 'prompt'; task: EffortDecision | null } | { kind: 'continue' } | { kind: 'command' } | null
   tally: Tally
-  /** a subagent run whose brief opens with the magpie-tasks marker: its effort is left alone; null until its first request */
-  skip: boolean | null
 }
 
 /** What a subagent's next run needs of the last one: the level it ran at, its open checks, and whether one still failed after a change. */
@@ -148,8 +139,6 @@ const loops = new Map<string, Loop>()
 const band = new Map<string, BandStatus>()
 /** Per subagent id, kept from the end of one run to the start of the next (SendMessage resumes the same id). */
 const held = new Map<string, Held>()
-/** Per subagent id, whether its brief opens with the magpie-tasks marker: that plugin sets its effort and draws its band line. */
-const magpieOwned = new Map<string, boolean>()
 let setup: Promise<{ cfg: ModConfig; client: JevClient | null; keyError: string | null; dir: string; mainEffort: Effort | null }> | null = null
 let keyWarned = false
 let authWarned = false
@@ -219,7 +208,7 @@ function newLoop(cfg: ModConfig, inherited: Bounds | null): Loop {
   return {
     router: new EffortRouter({ jev: null, bounds: cfg.bounds }),
     prompt: '', tagged: null, inherited, profile: null, effort: null, model: null, clientEffort: null,
-    ladder: new Ladder(), trail: [], next: null, tally: newTally(), skip: null,
+    ladder: new Ladder(), trail: [], next: null, tally: newTally(),
   }
 }
 
@@ -558,29 +547,6 @@ function warnAuth($: $, d: EffortDecision): void {
   $.ui.toast(`Jev: OpenAI refused the key (${code.replace('-', ' ').toUpperCase()}); routing by heuristics`)
 }
 
-/**
- * Whether a subagent's brief opens with the magpie-tasks marker. The brief is
- * the first user row of the plain view: that view keeps every row through a
- * compaction (measured on the main loop, 2026-11-09), while the api view then
- * opens with the summary. A subagent's brief never changes, so each id is read
- * until its brief is there, then not again.
- */
-async function magpieTask($: $, agentId: string): Promise<boolean> {
-  const known = magpieOwned.get(agentId)
-  if (known !== undefined) return known
-  const rows = await $.session.messages({ agentId })
-  if (!Array.isArray(rows)) throw new Error(`subagent conversation not readable: ${rows.deny}`)
-  const brief = rows.find((r) => r.role === 'user' && r.text)?.text
-  if (brief === undefined) return false
-  const owned = isMagpieTask(brief)
-  magpieOwned.set(agentId, owned)
-  for (const k of magpieOwned.keys()) {
-    if (magpieOwned.size <= OWNER_AGENTS) break
-    magpieOwned.delete(k)
-  }
-  return owned
-}
-
 const continuation = (loop: Loop): EffortDecision => ({
   kind: 'task', effort: loop.effort!, previous: loop.effort, changed: false, reasons: ['continues the last prompt'], source: 'local',
   jevLatencyMs: 0, ...(loop.profile ? { profile: loop.profile } : {}), policyVersion: policyVersion(),
@@ -647,15 +613,6 @@ async function decideStep($: $, e: { index: number; model: string; effort?: unkn
   const loop = loopFor(key, cfg)
   const session = await $.session.id()
 
-  // A subagent magpie-tasks routes: its effort is that plugin's, so this one
-  // neither sets a level nor reads a change of it as the person's /effort.
-  if (e.agentId && loop.skip === null) {
-    loop.skip = await magpieTask($, e.agentId)
-    if (loop.skip) {
-      await journal($, dir, { at: await $.clock.now(), session, agent: key, event: 'skip', reason: 'magpie-tasks', step: e.index, turnId: e.turnId, model: e.model, policy: policyVersion() })
-    }
-  }
-  if (loop.skip) return undefined
   await loadPin($, session)
 
   // The session's own effort changed between two requests on the same model:
@@ -812,8 +769,6 @@ export const register: Register = (on) => {
   on('prompt.submit', async ($, e, next) => {
     // A prompt delivered into a running turn joins that turn's steps.
     if (e.turnId !== undefined) return next(e)
-    // magpie-tasks' relay: the session's record and the next turn's start stay as the last prompt left them.
-    if (e.origin.kind === 'plugin' && e.origin.name === 'magpie-tasks' && e.text.startsWith(MAGPIE_TASKS_RELAY)) return next(e)
     let context = e.context
     try {
       if (CONTINUING_ORIGINS.has(e.origin.kind)) await markTurn($, 'continue', e.text)
@@ -849,8 +804,7 @@ export const register: Register = (on) => {
   on('turn.step', async function* ($, e, next) {
     let effort: Effort | undefined
     try {
-      // A subagent magpie-tasks routes has its band line from that plugin, whatever its model.
-      if (!e.agentId || !(await magpieTask($, e.agentId))) noteModel($, e.agentId ?? MAIN, e.model)
+      noteModel($, e.agentId ?? MAIN, e.model)
       effort = await decideStep($, e)
     } catch (err) {
       $.ui.log(`jev: step routing failed (${(err as Error)?.name ?? 'error'})`, { to: 'debug' })
@@ -875,8 +829,7 @@ export const register: Register = (on) => {
 
   // The band above the prompt: the model and trail of the loop whose
   // transcript is in view; the main loop's model is the session's until its
-  // first request. Nothing for a subagent before its first request or for one
-  // magpie-tasks routes (that plugin, inside this one, draws its line), and
+  // first request. Nothing for a subagent before its first request, and
   // nothing over a survey. The line sits on top of what the hooks beneath
   // draw: where the engine nests every plugin's hook in one chain (2.1.322 and
   // earlier), user plugins wrap the built-in ones, so a band that skipped
@@ -939,7 +892,6 @@ export const register: Register = (on) => {
     notes.clear()
     band.clear()
     held.clear()
-    magpieOwned.clear()
     pinned = null
     mainTag = null
     return next(e)

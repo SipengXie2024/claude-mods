@@ -131,11 +131,6 @@ async function saveState($: EngineInterface, state: StoredState): Promise<void> 
   })
 }
 
-async function isRouterMainLoop($: EngineInterface, agentId?: string): Promise<boolean> {
-  if (agentId !== undefined) return false
-  return (await $.env.get('MAGPIE_TASKS_ROLE'))?.trim() === 'router'
-}
-
 async function readMainMessages($: EngineInterface): Promise<unknown[]> {
   try {
     const messages = await $.session.messages({ as: 'api' })
@@ -177,15 +172,13 @@ function isCodeModeEligibleSubagent(agentId?: string, subagentType?: string): bo
 }
 
 /**
- * Whether a gate of this session tells a subagent's calls apart by agentId: magpie-tasks routing a
- * claude-telegram Router's or a long-task architect's subagents, or tg-router refusing the Router's
- * own work. The host leaves agentId off the calls a plugin makes with `$.tool.call`, so a subagent's
- * script here would run as the main loop: the Router's refusals would hit a worker (11-26: every Bash
- * of seven workers' scripts refused as the Router's), and an architect's file ranges would not hold.
+ * Whether this is a claude-telegram Router session: tg-router refuses the Router's own work and tells
+ * a worker's calls apart by agentId. The Router keeps its native and channel tools. The host leaves
+ * agentId off the calls a plugin makes with `$.tool.call`, so a worker's script here would run as the
+ * Router and be refused (11-26: every Bash of seven workers' scripts refused as the Router's).
  */
-async function subagentCallsGatedByAgentId($: EngineInterface): Promise<boolean> {
-  return (await $.state.get({ plugin: 'magpie-tasks', key: 'routesSubagents' })).value === true
-    || (await $.state.get({ plugin: 'tg-router', key: 'gatesMainLoop' })).value === true
+async function isRouterSession($: EngineInterface): Promise<boolean> {
+  return (await $.state.get({ plugin: 'tg-router', key: 'gatesMainLoop' })).value === true
 }
 
 async function isCodeModeEnabled(
@@ -195,9 +188,8 @@ async function isCodeModeEnabled(
   subagentType?: string,
 ): Promise<boolean> {
   if (!(await isActive($, rt.gatewayUrl))) return false
-  if (await isRouterMainLoop($, agentId)) return false
+  if (await isRouterSession($)) return false
   if (!isCodeModeEligibleSubagent(agentId, subagentType)) return false
-  if (agentId !== undefined && (await subagentCallsGatedByAgentId($))) return false
   return sessionEnabled($, rt, await $.session.id(), await loadState($))
 }
 
@@ -447,7 +439,6 @@ async function runCodeCall(
 
 declare module 'claude-code' {
   interface PluginState {
-    'magpie-tasks': { routesSubagents: boolean }
     'tg-router': { gatesMainLoop: boolean }
   }
 }

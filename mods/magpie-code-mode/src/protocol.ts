@@ -35,7 +35,6 @@ const KEPT_MCP_PREFIXES: readonly string[] = [
   'mcp__tg-router__',
   'mcp__tg-channel__',
   'mcp__plugin_telegram_',
-  'mcp__magpie-tasks__',
 ]
 
 function normalizeUrl(url: string): string {

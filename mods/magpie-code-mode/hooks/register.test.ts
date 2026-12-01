@@ -92,7 +92,6 @@ test('protocol helpers classify gateway URLs, hidden tools, and UI summaries', (
   expect(isHiddenByCodeMode('mcp__context-memory__notes_write')).toBe(false)
   expect(isHiddenByCodeMode('mcp__tg-router__dispatch')).toBe(false)
   expect(isHiddenByCodeMode('mcp__tg-channel__reply')).toBe(false)
-  expect(isHiddenByCodeMode('mcp__magpie-tasks__forward_long')).toBe(false)
   expect(isHiddenByCodeMode(CODE_TOOL)).toBe(false)
 
   expect(summarizeCodeForUi('// comment\nconst x = 1 + 2;\nx')).toBe('const x = 1 + 2;')
@@ -167,20 +166,20 @@ test('claude-magpie: registers code tool, hides fragmented tools, preserves cont
   expect(statusRes.text).toContain('已开启')
 })
 
-// magpie-tasks as it publishes a Router's or an architect's session: it routes and gates the subagents.
-const MAGPIE_TASKS_ROUTING = {
-  name: 'magpie-tasks',
+// tg-router as it publishes the Router's session: it refuses the main loop's work by agentId.
+const TG_ROUTER_GATE = {
+  name: 'tg-router',
   register(on: On) {
     on('session.start', async ($, e, next) => {
       const r = await next(e)
-      await $.state.set({ plugin: 'magpie-tasks', key: 'routesSubagents' }, true)
+      await $.state.set({ plugin: 'tg-router', key: 'gatesMainLoop' }, true)
       return r
     })
   },
 }
 
-test('claude-telegram Router (MAGPIE_TASKS_ROLE=router): the main loop and the workers magpie-tasks routes keep all native/channel tools', { plugins: [MAGPIE_TASKS_ROUTING] }, async ($, on) => {
-  mock.env(on, { ...MAGPIE_ENV, MAGPIE_TASKS_ROLE: 'router' })
+test('claude-telegram Router: the main loop and its workers keep all native/channel tools and get no Code Mode', { plugins: [TG_ROUTER_GATE] }, async ($, on) => {
+  mock.env(on, MAGPIE_ENV)
   wireHost(on)
 
   await $.session.start({ cwd: '/home/ubuntu', isInteractive: true, surface: 'terminal' })
@@ -202,9 +201,9 @@ test('claude-telegram Router (MAGPIE_TASKS_ROLE=router): the main loop and the w
   })
   expect(routerPrompt.sections.some(s => s.id === 'magpie-code-mode')).toBe(false)
 
-  // Worker subagent: magpie-tasks gates its calls by agentId, which a script's $.tool.call would lose,
-  // so it keeps Bash/Read and gets no Code Mode; a code call it still makes is refused.
-  expect((await $.tool.offer({ tool: CODE_TOOL, provider: { kind: 'plugin', plugin: 'magpie-code-mode' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(false)
+  // Worker subagent: tg-router tells its calls apart by agentId, which a script's $.tool.call would
+  // lose, so it keeps Bash/Read and gets no Code Mode; a code call it still makes is refused.
+  expect((await $.tool.offer({ tool: CODE_TOOL, provider: CODE_PROVIDER, for: 'list', agentId: 'worker-1' })).isOffered).toBe(false)
   expect((await $.tool.offer({ tool: 'Bash', provider: { kind: 'core' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(true)
   expect((await $.tool.offer({ tool: 'Read', provider: { kind: 'core' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(true)
   expect((await $.tool.offer({ tool: 'mcp__tg-channel__reply', provider: { kind: 'mcp', server: 'tg-channel' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(true)
@@ -212,29 +211,7 @@ test('claude-telegram Router (MAGPIE_TASKS_ROLE=router): the main loop and the w
   expect(refused.deny).toContain('disabled')
 })
 
-// tg-router as it publishes the Router's session: it refuses the main loop's work by agentId.
-const TG_ROUTER_GATE = {
-  name: 'tg-router',
-  register(on: On) {
-    on('session.start', async ($, e, next) => {
-      const r = await next(e)
-      await $.state.set({ plugin: 'tg-router', key: 'gatesMainLoop' }, true)
-      return r
-    })
-  },
-}
-
-test('claude-telegram Router without magpie-tasks: the workers keep their own tools and get no Code Mode', { plugins: [TG_ROUTER_GATE] }, async ($, on) => {
-  mock.env(on, { ...MAGPIE_ENV, MAGPIE_TASKS_ROLE: 'router' })
-  wireHost(on)
-  await $.session.start({ cwd: '/home/ubuntu', isInteractive: true, surface: 'terminal' })
-  expect((await $.tool.offer({ tool: CODE_TOOL, provider: CODE_PROVIDER, for: 'list', agentId: 'worker-1' })).isOffered).toBe(false)
-  expect((await $.tool.offer({ tool: 'Bash', provider: { kind: 'core' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(true)
-  const refused = await $.tool.call({ tool: CODE_TOOL, code: '1', agentId: 'worker-1' } as never)
-  expect(refused.deny).toContain('disabled')
-})
-
-test('subagents of a claude-magpie session magpie-tasks does not route get Code Mode', async ($, on) => {
+test('subagents of a claude-magpie session that is no Router get Code Mode', async ($, on) => {
   mock.env(on, MAGPIE_ENV)
   wireHost(on)
   await $.session.start({ cwd: '/home/ubuntu', isInteractive: true, surface: 'terminal' })
