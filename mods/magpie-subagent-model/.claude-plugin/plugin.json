@@ -1,7 +1,7 @@
 {
   "name": "magpie-subagent-model",
-  "version": "0.3.0",
-  "description": "Under claude-magpie only, inject the task-to-model routing table into the system prompt and route Agent and Workflow subagents via [model <id>] and [effort <level>] lines in the prompt.",
+  "version": "0.4.0",
+  "description": "Under claude-magpie only, inject the task-to-model routing table into the system prompt, route Agent and Workflow subagents via [model <id>] and [effort <level>] lines in the prompt (an Agent call's effort line becomes its effort parameter, so the subagent and its progress-summary forks share one level), and keep SendMessage from subagents that run on Codex models.",
   "author": {
     "name": "sipeng"
   },

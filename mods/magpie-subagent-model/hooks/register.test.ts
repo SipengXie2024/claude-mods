@@ -1,9 +1,13 @@
 import type { PromptComposeSection } from 'claude-code'
 import { test, expect, mock } from 'claude-code/testing'
 import {
+  AGENT_TOOL,
+  CODEX_SEND_MESSAGE_DENIAL,
   DEFAULT_MAGPIE_GATEWAY,
   SECTION_ID,
+  SEND_MESSAGE_TOOL,
   clampEffortForModel,
+  isCodexModel,
   isMagpieGateway,
   parseCapabilities,
   parseCapabilitiesIds,
@@ -47,21 +51,23 @@ const compose = async (
   return out.sections as PromptComposeSection[]
 }
 
-const createHarness = (env: Record<string, string>, flagSettings?: unknown) => {
+const createHarness = (env: Record<string, string>, flagSettings?: unknown, agents: any[] = [], states: Record<string, unknown> = {}) => {
   const hooks: Record<string, any> = {}
-  const on: any = (event: string, h: any) => {
-    hooks[event] = h
+  const on: any = (event: string, matcherOrHook: any, hook?: any) => {
+    hooks[hook ? `${event}:${matcherOrHook.tool}` : event] = hook ?? matcherOrHook
     return { catch: () => {} }
   }
   register(on, {} as any)
   const $: any = {
     env: { get: async (k: string) => env[k] },
     settings: { read: async () => flagSettings },
+    agent: { list: async () => agents },
+    state: { get: async ({ plugin, key }: { plugin: string; key: string }) => ({ value: states[`${plugin}.${key}`] }) },
   }
 
   const spawn = async (e: Record<string, unknown>, returnedAgentId = 'agent-1') => {
     let forwarded: any = null
-    const result = await hooks['agent.spawn']($, { fork: false, ...e }, async (x: any) => {
+    const result = await hooks['agent.spawn']($, { fork: false, tool_use_id: '', ...e }, async (x: any) => {
       forwarded = x
       return { agentId: returnedAgentId, model: x.model }
     })
@@ -80,7 +86,24 @@ const createHarness = (env: Record<string, string>, flagSettings?: unknown) => {
 
   const endSession = () => hooks['session.end']($, {}, (x: any) => x)
 
-  return { spawn, step, endSession }
+  // An Agent tool call as the tool.call hook sees it; returns the input the tool runs with.
+  const call = async (e: Record<string, unknown>) => {
+    let ran: any = null
+    await hooks[`tool.call:${AGENT_TOOL}`]($, { tool: AGENT_TOOL, tool_use_id: 'toolu_1', ...e }, async (x: any) => {
+      ran = x
+      return { result: 'ok' }
+    })
+    return ran
+  }
+
+  // A SendMessage call as the tool.call hook sees it; returns the hook's answer.
+  const send = async (e: Record<string, unknown>) =>
+    hooks[`tool.call:${SEND_MESSAGE_TOOL}`]($, { tool: SEND_MESSAGE_TOOL, tool_use_id: 'toolu_2', to: 'main', message: 'PING', ...e }, async () => ({ result: 'sent' }))
+
+  const offer = async (e: Record<string, unknown>) =>
+    hooks[`tool.offer:${SEND_MESSAGE_TOOL}`]($, { tool: SEND_MESSAGE_TOOL, provider: { plugin: 'engine', tier: 'core' }, for: 'list', ...e }, async () => ({ isOffered: true }))
+
+  return { spawn, step, endSession, offer, call, send }
 }
 
 test('native Claude (unset ANTHROPIC_BASE_URL): prompt.compose and agent.spawn untouched', async ($, on) => {
@@ -91,6 +114,7 @@ test('native Claude (unset ANTHROPIC_BASE_URL): prompt.compose and agent.spawn u
   const { forwarded } = await h.spawn({ prompt: '[model codex/gpt-6.2-astra]\n[effort max]\nDo work', model: 'opus' })
   expect(forwarded.model).toBe('opus')
   expect(forwarded.prompt).toBe('[model codex/gpt-6.2-astra]\n[effort max]\nDo work')
+  expect((await h.call({ prompt: '[model codex/gpt-6.2-astra]\n[effort max]\nDo work', model: 'opus' })).effort).toBeUndefined()
 })
 
 test('native Claude (api.anthropic.com): untouched', async ($, on) => {
@@ -143,55 +167,92 @@ test('claude-magpie: prompt.compose lists what each model alias resolves to', as
   expect(text).not.toContain('- `fable` →')
 })
 
-test('claude-magpie: [model ...] strips directive and overrides model; [effort ...] pins turn.step', async () => {
+test('claude-magpie: [model ...] strips directive and overrides model; an Agent call\'s [effort ...] becomes its effort parameter', async () => {
   const h = createHarness({
     ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY,
     CLAUDE_CODE_MODEL_CAPABILITIES: SAMPLE_CAPS,
   })
-  const { forwarded } = await h.spawn(
-    { prompt: '[model claude/claude-sonnet-5-5]\n[effort max]\nCheck server status.', model: 'opus' },
-    'agent-ops',
-  )
+  const prompt = '[model claude/claude-sonnet-5-5]\n[effort max]\nCheck server status.'
+  expect((await h.call({ prompt, model: 'opus', subagent_type: 'general-purpose' })).effort).toBe('max')
+
+  const { forwarded } = await h.spawn({ prompt, model: 'opus', tool_use_id: 'toolu_1' }, 'agent-ops')
   expect(forwarded.model).toBe('claude/claude-sonnet-5-5')
   expect(forwarded.prompt).toBe('[effort max]\nCheck server status.')
-
-  // Enforced on turn.step for the spawned agent, leaving main and other subagents untouched.
-  expect((await h.step({ agentId: 'agent-ops', effort: 'medium' })).effort).toBe('max')
-  expect((await h.step({ agentId: 'other-agent', effort: 'medium' })).effort).toBe('medium')
-  expect((await h.step({ effort: 'low' })).effort).toBe('low')
-
-  // session.end clears tracked efforts.
-  h.endSession()
+  // The definition carries the level, so no step is rewritten.
   expect((await h.step({ agentId: 'agent-ops', effort: 'medium' })).effort).toBe('medium')
+
+  // No line, a fork or a magpie-tasks brief leaves the call alone.
+  expect((await h.call({ prompt: 'Check server status.' })).effort).toBeUndefined()
+  expect((await h.call({ prompt, subagent_type: 'fork' })).effort).toBeUndefined()
+  expect((await h.call({ prompt: `[magpie-tasks task=t1 role=executor rule=r1 rules=v1 model=codex/gpt-6.2-astra effort=high]\n${prompt}` })).effort).toBeUndefined()
 })
 
-test('claude-magpie: effort is clamped to model capability ceiling and normalized in prompt', async () => {
+test('claude-magpie: a level the Agent call names itself stands, and its [effort ...] line follows it', async () => {
   const h = createHarness({
     ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY,
     CLAUDE_CODE_MODEL_CAPABILITIES: SAMPLE_CAPS,
   })
-  // hakimi/gemini-4-argon only advertises `effort` (ceiling high), so max clamps to high.
-  const { forwarded } = await h.spawn(
-    { prompt: '[model hakimi/gemini-4-argon]\n[effort: MAX]\nWrite explanation.' },
-    'agent-argon',
-  )
+  const ran = await h.call({ prompt: '[model claude/claude-sonnet-5-5]\n[effort xhigh]\nAudit.', effort: 'low' })
+  expect(ran.effort).toBe('low')
+  expect(ran.prompt).toBe('[model claude/claude-sonnet-5-5]\n[effort low]\nAudit.')
+  await h.spawn({ prompt: ran.prompt, tool_use_id: 'toolu_1' }, 'agent-low')
+  expect((await h.step({ agentId: 'agent-low', effort: 'low' })).effort).toBe('low')
+})
+
+test('claude-magpie: effort is clamped only to a model the call or spawn names', async () => {
+  const h = createHarness({
+    ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY,
+    CLAUDE_CODE_MODEL_CAPABILITIES: SAMPLE_CAPS,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: 'hakimi/gemini-4-argon',
+  })
+  // hakimi/gemini-4-argon only advertises `effort` (ceiling high), so max clamps to high,
+  // whether the [model ...] line names it or the call's model alias maps to it.
+  expect((await h.call({ prompt: '[model hakimi/gemini-4-argon]\n[effort: MAX]\nWrite explanation.' })).effort).toBe('high')
+  expect((await h.call({ prompt: '[effort max]\nWrite explanation.', model: 'haiku' })).effort).toBe('high')
+  // Without a named model the subagent's own (an agent definition's model, say) is unknown:
+  // the level goes as written and Claude Code lowers it for a model that cannot run it.
+  expect((await h.call({ prompt: '[effort max]\nWrite explanation.', subagent_type: 'Explore' })).effort).toBe('max')
+
+  const { forwarded } = await h.spawn({ prompt: '[model hakimi/gemini-4-argon]\n[effort: MAX]\nWrite explanation.' }, 'agent-argon')
   expect(forwarded.model).toBe('hakimi/gemini-4-argon')
   expect(forwarded.prompt).toBe('[effort high]\nWrite explanation.')
-  expect((await h.step({ agentId: 'agent-argon', effort: 'medium' })).effort).toBe('high')
 })
 
-test('claude-magpie: [effort ...] alone (without [model ...]) pins effort on turn.step', async () => {
+test('claude-magpie: a spawn no Agent call carried the level for is pinned on turn.step, except on Codex', async () => {
   const h = createHarness({
     ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY,
     CLAUDE_CODE_MODEL_CAPABILITIES: SAMPLE_CAPS,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: 'codex/gpt-6-astra',
   })
-  const { forwarded } = await h.spawn(
-    { prompt: '[effort xhigh]\nDeep numerical check.', parentModel: 'codex/gpt-6.2-astra' },
-    'agent-num',
+  // A plugin's own $.agent.spawn: no Agent call, no tool_use_id.
+  await h.spawn({ prompt: '[effort max]\nAudit the cache.', parentModel: 'claude/claude-opus-5-5' }, 'plugin-opus')
+  expect((await h.step({ agentId: 'plugin-opus', effort: 'high' })).effort).toBe('max')
+  await h.spawn({ prompt: '[effort max]\nAudit the cache.', parentModel: 'codex/gpt-6.2-astra' }, 'plugin-astra')
+  expect((await h.step({ agentId: 'plugin-astra', effort: 'high' })).effort).toBe('high')
+
+  // A Workflow agent() on Codex, named by its line or by a tier alias.
+  await h.spawn({ prompt: '[model codex/gpt-6.2-astra]\n[effort max]\nDo work.', workflow: { runId: 'wf_1', agentIndex: 1 } }, 'wf-astra')
+  expect((await h.step({ agentId: 'wf-astra', effort: 'high' })).effort).toBe('high')
+  await h.spawn({ prompt: '[effort low]\nList the files.', model: 'haiku', workflow: { runId: 'wf_1', agentIndex: 2 } }, 'wf-haiku')
+  expect((await h.step({ agentId: 'wf-haiku', effort: 'high' })).effort).toBe('high')
+
+  // A Codex subagent from an Agent call gets its level as the call's effort parameter.
+  expect((await h.call({ prompt: '[model codex/gpt-6.2-astra]\n[effort max]\nDo work.', model: 'opus' })).effort).toBe('max')
+  expect((await h.call({ prompt: '[effort low]\nList the files.', model: 'haiku' })).effort).toBe('low')
+})
+
+test('claude-magpie: under magpie-tasks routing the effort is left to that plugin', async () => {
+  const h = createHarness(
+    { ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY, CLAUDE_CODE_MODEL_CAPABILITIES: SAMPLE_CAPS },
+    undefined,
+    [],
+    { 'magpie-tasks.routesSubagents': true },
   )
-  expect(forwarded.model).toBeUndefined()
-  expect(forwarded.prompt).toBe('[effort xhigh]\nDeep numerical check.')
-  expect((await h.step({ agentId: 'agent-num', effort: 'medium' })).effort).toBe('xhigh')
+  // An architect's brief before magpie-tasks adds its marker.
+  const prompt = '[model codex/gpt-6.2-astra]\n[effort high]\nDo work.'
+  expect((await h.call({ prompt })).effort).toBeUndefined()
+  await h.spawn({ prompt: '[model claude/claude-sonnet-5-5]\n[effort high]\nDo work.' }, 'routed-sonnet')
+  expect((await h.step({ agentId: 'routed-sonnet', effort: 'low' })).effort).toBe('low')
 })
 
 test('claude-magpie: [model: claude/claude-opus-5-5] resolves [1m] variant from picker', async () => {
@@ -241,7 +302,12 @@ test('claude-magpie: a Workflow agent() is routed by its [model ...] and [effort
   )
   expect(forwarded.model).toBe('claude/claude-opus-5-5')
   expect(forwarded.prompt).toBe('[effort high]\nImplement the fix.')
+  // Enforced on turn.step for that agent only; session.end clears it.
   expect((await h.step({ agentId: 'wf-agent-1', effort: 'medium' })).effort).toBe('high')
+  expect((await h.step({ agentId: 'other-agent', effort: 'medium' })).effort).toBe('medium')
+  expect((await h.step({ effort: 'low' })).effort).toBe('low')
+  h.endSession()
+  expect((await h.step({ agentId: 'wf-agent-1', effort: 'medium' })).effort).toBe('medium')
 
   // Without directives the script's own model option stands.
   const plain = await h.spawn({ prompt: 'Review.', model: 'opus', workflow: { runId: 'wf_1', agentIndex: 2 } })
@@ -312,4 +378,39 @@ test('unit helpers: directives, capabilities, clamping, routing table', () => {
   const table = renderRoutingTable(new Set(['claude/claude-opus-5-5']))
   expect(table).toContain('`claude/claude-opus-5-5` · `high`')
   expect(table).toContain('`codex/gpt-6.2-astra` (unavailable) · `max`')
+})
+
+test('claude-magpie: SendMessage is kept from subagents on Codex models only', async () => {
+  const agents = [
+    { id: 'codex-sub', kind: 'local_agent', model: 'codex/gpt-6.2-astra' },
+    { id: 'alias-sub', kind: 'local_agent', model: 'codex/gpt-6-astra' },
+    { id: 'opus-sub', kind: 'local_agent', model: 'claude/claude-opus-5-5[1m]' },
+    { id: 'codex-mate', kind: 'in_process_teammate', model: 'codex/gpt-6.2-astra' },
+  ]
+  const h = createHarness({ ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY }, undefined, agents)
+  expect(await h.offer({ agentId: 'codex-sub' })).toEqual({ isOffered: false })
+  // A call (a fork shows its parent's list) is offered and refused at tool.call with where the result goes.
+  expect(await h.offer({ agentId: 'codex-sub', for: 'call' })).toEqual({ isOffered: true })
+  expect(await h.send({ agentId: 'codex-sub' })).toEqual({ deny: CODEX_SEND_MESSAGE_DENIAL })
+  expect(await h.send({ agentId: 'opus-sub' })).toEqual({ result: 'sent' })
+  expect(await h.send({ agentId: 'codex-mate' })).toEqual({ result: 'sent' })
+  expect(await h.send({})).toEqual({ result: 'sent' })
+  expect(await h.offer({ agentId: 'alias-sub' })).toEqual({ isOffered: false })
+  expect(await h.offer({ agentId: 'opus-sub' })).toEqual({ isOffered: true })
+  expect(await h.offer({ agentId: 'codex-mate' })).toEqual({ isOffered: true })
+  expect(await h.offer({})).toEqual({ isOffered: true })
+
+  // A workflow agent is not in $.agent.list(): its model comes from the spawn.
+  await h.spawn({ prompt: '[model codex/gpt-6.1-sol]\nDo work', workflow: { runId: 'wf_1', agentIndex: 1 } }, 'wf-agent')
+  expect(await h.offer({ agentId: 'wf-agent' })).toEqual({ isOffered: false })
+  await h.spawn({ prompt: 'Do work', model: 'claude/claude-sonnet-5-5' }, 'wf-claude')
+  expect(await h.offer({ agentId: 'wf-claude' })).toEqual({ isOffered: true })
+
+  const native = createHarness({}, undefined, agents)
+  expect(await native.offer({ agentId: 'codex-sub' })).toEqual({ isOffered: true })
+  expect(await native.send({ agentId: 'codex-sub' })).toEqual({ result: 'sent' })
+
+  expect(isCodexModel('codex/gpt-6.2-astra[1m]')).toBe(true)
+  expect(isCodexModel('claude/claude-opus-5-5')).toBe(false)
+  expect(isCodexModel(undefined)).toBe(false)
 })
