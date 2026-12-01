@@ -37,9 +37,15 @@ export function geminiModelScale(model: string | null): GeminiModelScale | null 
  */
 const LEVEL_IN_NAME = /-(?:minimal|low|medium|high|xhigh|max)(?:\[1m\])?$/i
 
-/** jev/ 网关自行设置推理强度，避免重复判断覆盖它的设置；名字里带档位的模型没有可选的强度。 */
+/**
+ * jev/ 网关自行设置推理强度，避免重复判断覆盖它的设置；名字里带档位的模型没有可选的强度。
+ * GPT 模型不接入：ChatGPT 后端按推理强度分开保存提示缓存，而 Claude Code 自己发起的 fork
+ * （子代理每 30 秒一次的进度摘要、离开后的回顾、下一句建议）按会话强度发送，不经过 turn.step。
+ * jev 给 GPT 循环设的强度一旦与会话强度不同，这些 fork 每次都要把整段对话不带缓存重算
+ * （2026-12-01 实测：6 小时 300 次，命中 2.5%）。
+ */
 export function isRoutedModel(model: string): boolean {
-  return !/^jev\//i.test(model) && !LEVEL_IN_NAME.test(model) && (/opus|mythos/i.test(model) || openAIModelScale(model) !== null || geminiModelScale(model) !== null)
+  return !/^jev\//i.test(model) && !LEVEL_IN_NAME.test(model) && (/opus|mythos/i.test(model) || geminiModelScale(model) !== null)
 }
 
 /**

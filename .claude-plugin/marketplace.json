@@ -32,7 +32,7 @@
     {
       "name": "jev",
       "source": "./mods/jev",
-      "description": "Jev effort routing for Opus and Mythos (policy.v12): start effort per prompt, follow-up fault raise, check-failure ladder."
+      "description": "Jev effort routing for Opus, Mythos and Gemini 4 (policy.v18): start effort per prompt, follow-up fault raise, check-failure ladder; GPT models stay at the session effort."
     },
     {
       "name": "mode",

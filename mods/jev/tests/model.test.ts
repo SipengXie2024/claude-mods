@@ -1,25 +1,25 @@
 import assert, { test } from './assert';
 import { geminiModelScale, isRoutedModel, modelLabel, openAIModelScale } from '../src/model';
 
-test('Magpie 的 Astra 和 GPT-6.1 Sol 使用各自策略并接入判断', () => {
+test('Magpie 的 Astra 和 GPT-6.1 Sol 有各自的策略表，但不接入判断', () => {
   for (const model of ['gpt-6-astra', 'codex/gpt-6-astra', 'gpt-6-astra-900k']) {
     assert.equal(openAIModelScale(model), 'astra');
-    assert.equal(isRoutedModel(model), true);
+    assert.equal(isRoutedModel(model), false);
   }
   for (const model of ['gpt-6.1-sol', 'codex/gpt-6.1-sol']) {
     assert.equal(openAIModelScale(model), 'sol-6.1');
-    assert.equal(isRoutedModel(model), true);
+    assert.equal(isRoutedModel(model), false);
   }
 });
 
-test('GPT-6.2 Astra 和 GPT-6.2 Sol 使用各自策略并接入判断', () => {
+test('GPT-6.2 Astra 和 GPT-6.2 Sol 有各自的策略表，但不接入判断', () => {
   for (const model of ['gpt-6.2-astra', 'codex/gpt-6.2-astra', 'gpt-6.2-astra-900k', 'codex/gpt-6.2-astra[1m]', 'codex/gpt-6.2-astra-900k[1m]']) {
     assert.equal(openAIModelScale(model), 'astra-6.2', model);
-    assert.equal(isRoutedModel(model), true, model);
+    assert.equal(isRoutedModel(model), false, model);
   }
   for (const model of ['gpt-6.2-sol', 'codex/gpt-6.2-sol', 'codex/gpt-6.2-sol[1m]']) {
     assert.equal(openAIModelScale(model), 'sol-6.2', model);
-    assert.equal(isRoutedModel(model), true, model);
+    assert.equal(isRoutedModel(model), false, model);
   }
   for (const model of ['codex/gpt-6.2-sol-900k', 'codex/gpt-6.2-terra', 'codex/gpt-6.2-astra-high', 'codex/gpt-6.2-sol-low']) {
     assert.equal(openAIModelScale(model), null, model);
@@ -79,7 +79,7 @@ test('a model whose ID names its reasoning level is left at that level', () => {
   ];
   for (const model of named) assert.equal(isRoutedModel(model), false, model);
   const bare = [
-    'claude/claude-opus-5-5', 'claude-mythos-5-2[1m]', 'codex/gpt-6-astra-900k', 'codex/gpt-6.1-sol', 'codex/gpt-6.2-astra', 'codex/gpt-6.2-sol[1m]',
+    'claude/claude-opus-5-5', 'claude-mythos-5-2[1m]',
     'hakimi/gemini-4-argon', 'hakimi/gemini-4-carbon', 'hakimi/gemini-4-neon', 'hakimi/gemini-4-hydrogen', 'hakimi/claude-opus-5-5',
   ];
   for (const model of bare) assert.equal(isRoutedModel(model), true, model);

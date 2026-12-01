@@ -623,3 +623,11 @@ Probe hooks in the same session (/tmp/mt-e2e-qg8n), a second `claude-magpie` ses
 - jev 的 advisor 提示原来只看全局 `advisorModel`，Neon/GPT 会被要求调用一个不存在的工具，Fable/Mythos 会被要求做 advisor-guard 禁止的事。改为：主循环最近一次 `advisor_tool` 提醒确实提供了 advisor（引擎原文和其他插件改写后的文字都不是"不再可用"或"Never consult"），且模型不是 Fable/Mythos。
 - advisor-guard 原来对子代理一律放行（假设子代理跑 Opus）。claude-magpie 下子代理会被路由到 Mythos 5.1：11-30 06:43–07:00 Magpie 代答 17 次 advisor，每次把 46–55 万 token 的整段对话交给新的 Claude Code（只读到 22,237 的系统提示和工具），16 次在 55 秒超时。现在按子代理自己的模型判断（`$.agent.list()` 的 `model`，Workflow 子代理取 `agent.spawn` 解析出的模型）。
 - 仍存在：Opus 会话经 Magpie 询问 advisor 时，每次询问也是新的 Claude Code 读入整段对话，不复用上一次询问的缓存（同一周 37 次成功询问的父请求是 Opus 5.5）。
+
+## 2026-12-01 — jev 不再接管 GPT 模型：ChatGPT 后端按强度分缓存，Claude Code 自己的 fork 跟不上 jev 的强度
+
+- **测量**：`~/.config/magpie/usage.jsonl` 6 小时内，`gpt-6.2-astra` 子代理自己的步骤命中 97.7%；强度与所在子代理不同的请求 300 次，命中 2.5%，约 5800 万未缓存 token。这些请求是 Claude Code 2.1.333 的子代理进度摘要（querySource `agent_summary`，每 30 秒一次，full 模式）：把子代理整段对话 fork 出来，在最后一条 user 消息后接 "Describe your most recent action in 3-5 words…"，模型与子代理相同，强度取会话强度。jev 日志（`~/.config/jev-opus/mod-journal-2026-12-01.jsonl`）里 GPT 子代理的 12 次决定全在 `step 0`，把会话的 `high` 改成 `xhigh`/`max`/`medium`/`low`，两边因此对不上。
+- **按强度分缓存的实测**：抓到的真实请求（`/tmp/cc-sidecall/cap/0003.json`）前面加随机串后按 low、low、xhigh、xhigh、high、low 依次发到 magpie，`cache_read` 为 0、25088、0、25088、0、25088。一个无工具的纯文本合成请求换强度后仍然命中，所以“分开存”只在 Claude Code 请求的形态下测到。Claude 与 Gemini 的缓存不分强度（opus 的摘要 fork 强度不同也命中 99%）。
+- **为什么 mod 修不了 fork 本身**：Claude Code 的 fork（`runForkedAgent`，带 `cacheSafeParams`）不经过 `turn.step`，mod 能用的事件里没有能改它强度的。`magpie-heads-up` 用 `$.model.fork` 自己传强度，所以不受影响（见 2026-11-26 条）。
+- **决定（用户 12-01）**：jev 对 GPT 不再换档。`src/model.ts` 的 `isRoutedModel` 去掉 OpenAI 模型，GPT 主线程和子代理都留在会话强度。验证：`claude-magpie -p --model codex/gpt-6.2-astra` 加一个跑约 90 秒的 GPT 子代理（`CLAUDE_CODE_AGENT_PROGRESS_SUMMARIES=1`），jev 日志 0 条，全部请求 `high`，摘要请求命中 91–99%；步骤写在 `mods/jev/.claude/skills/verify/SKILL.md`。
+- **仍会对不上的情况**：`[effort X]`（`magpie-subagent-model` 用 `turn.step` 固定）和 `magpie-tasks` 给 GPT 子代理设的强度与会话强度不同时，摘要请求照样不命中。
