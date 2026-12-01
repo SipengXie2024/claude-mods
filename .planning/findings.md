@@ -651,3 +651,15 @@ Probe hooks in the same session (/tmp/mt-e2e-qg8n), a second `claude-magpie` ses
 
 - **问题（代码审查发现，已复现）**：`[model …]`、`[effort …]` 的正则带 `/m`，会匹配指令里任意一行。tg-router 把用户的 Telegram 原话原样接在 worker 指令末尾，所以原话里一行 `[effort ultra]` 会让这条消息永远派不出去（`Unknown effort level`），一行 `[model codex/…]` 会把 worker 悄悄换成那个模型，并把这一行从指令里删掉。复现：对一段 tg-router 风格的指令调用 `parseEffortDirective`/`parseModelDirective`，修复前得到 `{ok:false, raw:'ultra'}` 和 `codex/gpt-6.2-astra`。
 - **修复**：只解析指令开头连续的控制行（中间允许空行），遇到第一行正文就停；识别、删除和改写都限定在这一段。实测：正文里引用 `[effort ultra]` 的 Agent 调用正常启动（`QUOTE_OK`）；开头写 `[model claude/claude-sonnet-5-5]`、`[effort low]` 的子代理照常跑在 Sonnet、`low`。
+
+## 2026-12-01 — magpie-code-mode：脚本隔离、权限与引擎事实（代码审查 11 条）
+
+- **修复**：每个对话的脚本在自己的线程里跑（新文件 `src/loop.mjs`），`worker.mjs` 主线程只负责 socket，超过截止时间 2 秒还不让出就结束那个线程，其他对话的变量不受影响；没人处理的 rejection 让这个脚本以错误结束，不再让 worker 退出；脚本结束要等它发起的每个宿主调用都有应答，没 await 的调用照样执行；所有工具调用改走 `$.agent.call({ tool, input, agentId }, { signal })`，遵守拒绝规则，按调用方自己的 agentId 和目录执行（worktree 子代理的 `pwd` 是自己的 worktree，jev 把子代理的检查记在子代理名下）；退出码 1 只在最后一段命令是 grep、rg、find、diff、test、`[`、`[[`、git diff、git grep 时才算正常（`src/shell.mjs`）；`.cwd()`/`.env()` 改为 `( cd DIR && export K='v' && { CMD\n} )`；Esc 通过 `next.signal` 中止脚本；sleep 在 worker 里等、Bash 的 timeout 截到剩余时间；worker 由 session.start 启动的常驻协调循环拉起和结束，不再归某一次调用所有；worker 自己记下 `process.ppid`，父进程变了就退出，启动超时用 `kill -KILL` 结束。
+- **引擎事实（Claude Code 2.1.333，实测）**：`$` 不能保存到变量里（validate 报 “$ itself is assigned”）；session.start 里启动的常驻循环在 `/clear` 后仍然有效；`$.agent.call` 能调用被 `tool.offer` 隐藏的工具，且不触发 `tool.offer` 的 `for:'call'`；Claude Code 的 Bash 自己已按“最后一段命令”判断 grep 一类的 exit 1，只给出 `returnCodeInterpretation`；钩子在 `$.clock` 上的等待计入它自己的 10 秒预算（所以 sleep 挪进 worker，启动等待改为 8 秒）；在没有改动时执行 `/reload-plugins`，提示 “0 hooks”，Code Mode 接着用原来的 worker（`eval="2"`）。
+- **行为变化**：非 bypass 的权限模式下，脚本里的每个调用都会按权限规则询问；服务端判定的 auto 模式会直接拒绝 `$.agent.call`，claude-magpie 设了 `CLAUDE_CODE_AUTO_MODE_SERVER=0`，不受影响。脚本返回时它的定时器全部清掉，“不 await、内部先 sleep 再写文件”的异步函数，写文件那一步不会执行。
+
+## 2026-12-01 — magpie-heads-up 与 insight-box（代码审查 3 条）
+
+- **heads-up 展开的卡片**：审查认为“展开后永不过期、期间不再自动检查”是 bug。Claude Code 自带的 You should know 插件就是这样（`x.kind==="explained"` 时一直保留，`H!==null` 时跳过检查，只在 session.end 清除）。用户 12-01 决定保持一致，不加过期规则；测试 “an expanded card stays until the session ends” 固定这个行为。
+- **heads-up 的 “none”**：带破折号、省略号、markdown 强调或括号的 “none” 原来会画成一张卡片，`NONE_RE` 改为允许这些写法，`**None** of the tests…` 这类仍是提醒。
+- **insight-box**：回复在代码块里展示 ★ 思路格式时会从代码块中间切开；现在按 CommonMark 跟踪围栏代码块，代码块里的行不算方框的开头或结尾。一条回复只画第一个框（Plain 输出风格要求回复以一个思路块结尾）。

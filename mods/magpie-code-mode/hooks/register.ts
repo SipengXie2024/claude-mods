@@ -8,6 +8,7 @@ import {
   SECTION_ID,
   buildSystemPromptSection,
   buildToolDescription,
+  capBashInput,
   clampTimeout,
   isHiddenByCodeMode,
   isMagpieGateway,
@@ -16,7 +17,8 @@ import {
 
 // Under claude-magpie only, port Claude Code's Code Mode:
 // - Hides fragmented file/shell/search/web/MCP tools via `tool.offer`
-//   (while keeping them callable inside JS scripts through `$.tool.call`)
+//   (while keeping them callable inside JS scripts through `$.agent.call`,
+//   as the calling loop's own calls: its permission rules, folder and agentId)
 // - Registers `mcp__magpie-code-mode__code` (isDeferred: false) backed by a
 //   per-session persistent Bun VM worker over a private Unix domain socket
 // - Injects Code Mode instructions and TypeScript declarations via `prompt.compose`
@@ -30,22 +32,31 @@ interface StoredState {
 interface WorkerHandle {
   sockPath: string
   token: string
-  alive: boolean
-  startedOnce: boolean
+  state: 'starting' | 'ready' | 'gone'
+  /** Read from the worker's first output line; kills it when it stops answering. */
+  pid?: number
+  stderr: string
+  ready: Promise<void>
 }
+
+type SupervisorJob =
+  | { kind: 'spawn'; handle: WorkerHandle; argv: string[]; settle: (err?: Error) => void }
+  | { kind: 'abort'; handle: WorkerHandle; execId: string }
+  | { kind: 'kill'; handle: WorkerHandle }
 
 interface WorkerStepResponse {
   status: 'done' | 'need_tools' | 'continue'
   execId?: string
   evalNum?: number
+  /** On need_tools: how long the script has left; its calls end by then. */
+  remainingMs?: number
   isError?: boolean
   output?: string
   calls?: Array<{
     id: number
-    kind: 'tool' | 'sleep' | 'fs_exists' | 'search_tools' | 'describe_tool'
+    kind: 'tool' | 'fs_exists' | 'search_tools' | 'describe_tool'
     tool?: string
     input?: Record<string, unknown>
-    ms?: number
     path?: string
     query?: string
     max?: number
@@ -57,9 +68,10 @@ interface Runtime {
   gatewayUrl: string
   defaultTimeoutMs: number
   workers: Map<string, WorkerHandle>
-  starting: Map<string, Promise<WorkerHandle>>
+  /** Where worker sockets go: $TMPDIR, read at session.start. */
+  tmpDir: string
+  supervisor: { running: boolean; jobs: SupervisorJob[]; wake?: () => void }
   registeredSessions: Set<string>
-  freshContextNotice: Set<string>
   // Per-session result of the history check, for sessions without an explicit
   // /code-mode choice: false = resumed from before Code Mode existed (skip it),
   // true = Code Mode era session (follow the global default).
@@ -68,6 +80,11 @@ interface Runtime {
 
 const STORE_KEY = 'state'
 const MAX_STORED_SESSIONS = 64
+// Below the hook's own 10 s budget, which a clock wait counts against.
+const WORKER_START_TIMEOUT_MS = 8_000
+// The worker answers each eval or resume within about 12 s, whatever the script does.
+const WORKER_STEP_TIMEOUT_MS = 30_000
+const WORKER_ABORT_TIMEOUT_MS = 10_000
 
 function parseState(raw: unknown): StoredState {
   const state: StoredState = { defaultEnabled: true, sessions: {} }
@@ -172,10 +189,8 @@ function isCodeModeEligibleSubagent(agentId?: string, subagentType?: string): bo
 }
 
 /**
- * Whether this is a claude-telegram Router session: tg-router refuses the Router's own work and tells
- * a worker's calls apart by agentId. The Router keeps its native and channel tools. The host leaves
- * agentId off the calls a plugin makes with `$.tool.call`, so a worker's script here would run as the
- * Router and be refused (11-26: every Bash of seven workers' scripts refused as the Router's).
+ * Whether this is a claude-telegram Router session (tg-router publishes `gatesMainLoop`): the Router
+ * and its workers keep their native and channel tools and get no Code Mode.
  */
 async function isRouterSession($: EngineInterface): Promise<boolean> {
   return (await $.state.get({ plugin: 'tg-router', key: 'gatesMainLoop' })).value === true
@@ -193,16 +208,21 @@ async function isCodeModeEnabled(
   return sessionEnabled($, rt, await $.session.id(), await loadState($))
 }
 
+/** The worker answered with an error status: it is up, and the request failed. */
+class WorkerHttpError extends Error {}
+
 async function workerFetch<T>(
   $: EngineInterface,
   worker: WorkerHandle,
   path: string,
   method: 'GET' | 'POST',
   body?: unknown,
+  timeoutMs?: number,
 ): Promise<T> {
   const res = await $.http.fetch(`http://localhost${path}`, {
     method,
     socketPath: worker.sockPath,
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     headers: {
       authorization: `Bearer ${worker.token}`,
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
@@ -210,98 +230,145 @@ async function workerFetch<T>(
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   })
   if (!res.ok) {
-    throw new Error(`magpie-code-mode worker HTTP ${res.status}: ${res.text.slice(0, 400)}`)
+    throw new WorkerHttpError(`magpie-code-mode worker HTTP ${res.status}: ${res.text.slice(0, 400)}`)
   }
   return JSON.parse(res.text) as T
 }
 
+function queueJob(rt: Runtime, job: SupervisorJob): void {
+  if (!rt.supervisor.running) {
+    throw new Error('Code Mode worker supervisor is not running: session.start has not run for this module.')
+  }
+  rt.supervisor.jobs.push(job)
+  rt.supervisor.wake?.()
+}
+
+/**
+ * Runs for the module's life from session.start, and spawns, aborts and kills
+ * the session's workers: a process spawned in a code call's hook would end
+ * when that call's `next.signal` aborts (Esc, a stopped subagent), taking every
+ * loop's REPL with it, and that call's own `$` stops answering at the abort.
+ */
+async function supervise($: EngineInterface, rt: Runtime): Promise<void> {
+  const sup = rt.supervisor
+  for (;;) {
+    const job = sup.jobs.shift()
+    if (job === undefined) {
+      await new Promise<void>(resolve => { sup.wake = resolve })
+      sup.wake = undefined
+      continue
+    }
+    if (job.kind === 'spawn') void runWorker($, job)
+    else if (job.kind === 'abort') void abortExec($, job.handle, job.execId)
+    else void killWorker($, job.handle)
+  }
+}
+
+/** Owns one worker process: leaving the loop (a handle marked gone) ends it. */
+async function runWorker($: EngineInterface, job: Extract<SupervisorJob, { kind: 'spawn' }>): Promise<void> {
+  const { handle } = job
+  let stdout = ''
+  let failure: string | undefined
+  try {
+    for await (const chunk of $.process.spawn({ argv: job.argv })) {
+      if (handle.state === 'gone') break
+      if (chunk.stream === 'stderr') {
+        handle.stderr = (handle.stderr + chunk.text).slice(-2000)
+        continue
+      }
+      if (handle.state !== 'starting') continue
+      stdout += chunk.text
+      const pid = /^PID (\d+)$/m.exec(stdout)
+      if (pid && handle.pid === undefined) handle.pid = Number(pid[1])
+      if (/^READY$/m.test(stdout)) {
+        handle.state = 'ready'
+        job.settle()
+      }
+    }
+  } catch (err) {
+    failure = err instanceof Error ? err.message : String(err)
+  }
+  const wasStarting = handle.state === 'starting'
+  handle.state = 'gone'
+  if (wasStarting) {
+    job.settle(new Error(`Code Mode worker exited before it was ready: ${failure ?? (handle.stderr.trim() || 'no output')}`))
+  } else if (failure !== undefined) {
+    $.ui.log(`magpie-code-mode: worker stream failed: ${failure}`, { to: 'debug' })
+  }
+}
+
+// An abort or kill has no caller left to answer: its failure goes to the debug log.
+async function abortExec($: EngineInterface, worker: WorkerHandle, execId: string): Promise<void> {
+  if (worker.state !== 'ready') return
+  await workerFetch($, worker, '/abort', 'POST', { execId }, WORKER_ABORT_TIMEOUT_MS).then(
+    () => undefined,
+    err => $.ui.log(`magpie-code-mode: abort of ${execId} failed: ${String(err)}`, { to: 'debug' }),
+  )
+}
+
+async function killWorker($: EngineInterface, worker: WorkerHandle): Promise<void> {
+  if (worker.pid === undefined) return
+  const ran = await $.process.run(['kill', '-KILL', String(worker.pid)])
+  if (ran.exitCode !== 0) {
+    $.ui.log(`magpie-code-mode: kill ${worker.pid} exited ${ran.exitCode}: ${ran.stderr.trim()}`, { to: 'debug' })
+  }
+}
+
+/** Marks a worker unusable and has the supervisor kill its process. */
+function discardWorker(rt: Runtime, worker: WorkerHandle): void {
+  if (worker.state === 'gone') return
+  worker.state = 'gone'
+  queueJob(rt, { kind: 'kill', handle: worker })
+}
+
 async function ensureWorker($: EngineInterface, rt: Runtime, sid: string): Promise<{ worker: WorkerHandle; isFresh: boolean }> {
   const existing = rt.workers.get(sid)
-  if (existing && existing.alive) {
+  if (existing?.state === 'ready') return { worker: existing, isFresh: false }
+  if (existing?.state === 'starting') {
+    await awaitReady($, rt, existing)
     return { worker: existing, isFresh: false }
   }
-  const inflight = rt.starting.get(sid)
-  if (inflight) {
-    return { worker: await inflight, isFresh: false }
+
+  const rand = crypto.randomUUID().replaceAll('-', '').slice(0, 12)
+  const sockPath = `${rt.tmpDir}/magpie-cm-${sid.slice(0, 8)}-${rand}.sock`
+  const token = crypto.randomUUID()
+  let settle!: (err?: Error) => void
+  const handle: WorkerHandle = {
+    sockPath,
+    token,
+    state: 'starting',
+    stderr: '',
+    ready: new Promise<void>((resolve, reject) => {
+      settle = err => (err ? reject(err) : resolve())
+    }),
   }
+  rt.workers.set(sid, handle)
+  queueJob(rt, { kind: 'spawn', handle, argv: ['bun', `${$.plugin.root}/src/worker.mjs`, sockPath, token], settle })
+  await awaitReady($, rt, handle)
+  return { worker: handle, isFresh: existing !== undefined }
+}
 
-  const hadPrevious = existing !== undefined
-  const startPromise = (async (): Promise<WorkerHandle> => {
-    const tmpDir = (await $.env.get('TMPDIR')) || '/tmp'
-    const rand = crypto.randomUUID().replaceAll('-', '').slice(0, 12)
-    const sockPath = `${tmpDir.replace(/\/+$/, '')}/magpie-cm-${sid.slice(0, 8)}-${rand}.sock`
-    const token = crypto.randomUUID()
-    const workerScript = `${$.plugin.root}/src/worker.mjs`
-    const handle: WorkerHandle = { sockPath, token, alive: false, startedOnce: true }
-
-    const stream = $.process.spawn({
-      argv: ['bun', workerScript, sockPath, token],
-    })
-
-    let resolveReady!: () => void
-    let rejectReady!: (err: Error) => void
-    const readyPromise = new Promise<void>((res, rej) => {
-      resolveReady = res
-      rejectReady = rej
-    })
-
-    let stderrBuf = ''
-    let settled = false
-    const drain = (async () => {
-      try {
-        for await (const chunk of stream) {
-          if (chunk.stream === 'stdout' && !settled && chunk.text.includes('READY')) {
-            settled = true
-            handle.alive = true
-            resolveReady()
-          } else if (chunk.stream === 'stderr') {
-            stderrBuf = (stderrBuf + chunk.text).slice(-2000)
-          }
-        }
-        handle.alive = false
-        if (!settled) {
-          settled = true
-          rejectReady(new Error(`Code Mode worker exited before ready: ${stderrBuf.trim() || 'no output'}`))
-        }
-      } catch (err) {
-        handle.alive = false
-        if (!settled) {
-          settled = true
-          rejectReady(err instanceof Error ? err : new Error(String(err)))
-        }
-      }
-    })()
-    void drain
-
-    const timer = $.clock.sleep(10_000).then(() => {
-      if (!settled) {
-        settled = true
-        rejectReady(new Error(`Code Mode worker start timed out: ${stderrBuf.trim() || 'no output'}`))
-      }
-    })
-
-    await Promise.race([readyPromise, timer])
-    if (!handle.alive) {
-      throw new Error(`Code Mode worker failed to start: ${stderrBuf.trim() || 'unknown error'}`)
-    }
-    rt.workers.set(sid, handle)
-    return handle
-  })()
-
-  rt.starting.set(sid, startPromise)
-  try {
-    const worker = await startPromise
-    return { worker, isFresh: hadPrevious }
-  } finally {
-    rt.starting.delete(sid)
-  }
+async function awaitReady($: EngineInterface, rt: Runtime, worker: WorkerHandle): Promise<void> {
+  // The timer ends once the worker is ready: a clock wait counts against the hook's own budget.
+  const stop = new AbortController()
+  const timer = $.clock.sleep(WORKER_START_TIMEOUT_MS, { signal: stop.signal }).then(
+    () => false,
+    (err: unknown) => {
+      if (stop.signal.aborted) return false
+      throw err
+    },
+  )
+  const isReady = await Promise.race([worker.ready.then(() => true), timer]).finally(() => stop.abort())
+  if (isReady) return
+  discardWorker(rt, worker)
+  throw new Error(`Code Mode worker did not start within ${WORKER_START_TIMEOUT_MS} ms: ${worker.stderr.trim() || 'no output'}`)
 }
 
 async function shutdownWorker($: EngineInterface, rt: Runtime, sid: string): Promise<void> {
   const worker = rt.workers.get(sid)
   rt.workers.delete(sid)
-  if (!worker || !worker.alive) return
-  worker.alive = false
+  if (!worker || worker.state !== 'ready') return
+  worker.state = 'gone'
   try {
     await workerFetch($, worker, '/shutdown', 'POST', {})
   } catch {
@@ -309,16 +376,64 @@ async function shutdownWorker($: EngineInterface, rt: Runtime, sid: string): Pro
   }
 }
 
+/**
+ * One eval or resume. A worker that does not answer in time (or at all) is
+ * discarded and killed; the next code call starts a new one. An error status
+ * comes from a worker that is up and is thrown as it is.
+ */
+async function stepWorker(
+  $: EngineInterface,
+  rt: Runtime,
+  worker: WorkerHandle,
+  path: '/eval' | '/resume',
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<WorkerStepResponse> {
+  try {
+    return await workerFetch<WorkerStepResponse>($, worker, path, 'POST', body, WORKER_STEP_TIMEOUT_MS)
+  } catch (err) {
+    if (signal.aborted || err instanceof WorkerHttpError) throw err
+    discardWorker(rt, worker)
+    throw new Error(`Code Mode worker stopped answering (${err instanceof Error ? err.message : String(err)}); it was stopped, and the next call starts a new one.`)
+  }
+}
+
+/** Runs one round of a script's host calls; each ends by the script's deadline or when the code call is stopped. */
+async function runHostCalls(
+  $: EngineInterface,
+  calls: NonNullable<WorkerStepResponse['calls']>,
+  agentId: string | undefined,
+  signal: AbortSignal,
+  remainingMs: number,
+  context: string[],
+): Promise<Array<{ id: number; value?: unknown; error?: string }>> {
+  const cut = new AbortController()
+  const stop = (): void => cut.abort()
+  signal.addEventListener('abort', stop)
+  if (signal.aborted) cut.abort()
+  // The deadline timer ends with this round (or when the code call stops): that rejection is its cancellation.
+  const deadline = $.clock.sleep(remainingMs, { signal: cut.signal }).then(stop, () => undefined)
+  try {
+    return await Promise.all(calls.map(c => executeHostCall($, c, agentId, cut.signal, remainingMs, context)))
+  } finally {
+    signal.removeEventListener('abort', stop)
+    cut.abort()
+    await deadline
+  }
+}
+
 async function executeHostCall(
   $: EngineInterface,
   call: NonNullable<WorkerStepResponse['calls']>[number],
+  agentId: string | undefined,
+  signal: AbortSignal,
+  remainingMs: number,
+  context: string[],
 ): Promise<{ id: number; value?: unknown; error?: string }> {
+  if (signal.aborted) {
+    return { id: call.id, error: 'Not run: the script reached its timeout or the code call was stopped.' }
+  }
   try {
-    if (call.kind === 'sleep') {
-      await $.clock.sleep(Math.max(0, Math.min(600_000, call.ms ?? 0)))
-      return { id: call.id, value: { ok: true } }
-    }
-
     if (call.kind === 'fs_exists') {
       const exists = typeof call.path === 'string' && call.path.length > 0 ? await $.fs.exists(call.path) : false
       return { id: call.id, value: { exists } }
@@ -372,10 +487,12 @@ async function executeHostCall(
       const args = (call.input && typeof call.input === 'object' && !Array.isArray(call.input))
         ? call.input
         : {}
-      const out = (await $.tool.call({
-        tool: toolName,
-        ...args,
-      } as never)) as Record<string, unknown>
+      const input = toolName === 'Bash' ? capBashInput(args, remainingMs) : args
+      const out = (await $.agent.call(
+        { tool: toolName, input, ...(agentId !== undefined ? { agentId } : {}) },
+        { signal },
+      )) as Record<string, unknown>
+      if (Array.isArray(out['context'])) context.push(...(out['context'] as string[]))
       return {
         id: call.id,
         value: {
@@ -389,6 +506,9 @@ async function executeHostCall(
 
     return { id: call.id, error: `Unknown host call kind: ${String(call.kind)}` }
   } catch (err) {
+    if (signal.aborted) {
+      return { id: call.id, error: 'Stopped: the script reached its timeout or the code call was stopped.' }
+    }
     return { id: call.id, error: err instanceof Error ? err.message : String(err) }
   }
 }
@@ -399,7 +519,8 @@ async function runCodeCall(
   code: string,
   timeoutMs: number,
   agentId: string | undefined,
-): Promise<string> {
+  signal: AbortSignal,
+): Promise<{ output: string; context: string[] }> {
   const sid = await $.session.id()
   const loopId = agentId ?? 'main'
   const cwd = await $.session.cwd()
@@ -411,30 +532,23 @@ async function runCodeCall(
     ? '⚠ This REPL context is new: variables, functions and timers from earlier scripts in this conversation don\'t exist in it.\n'
     : ''
 
-  let step = await workerFetch<WorkerStepResponse>($, worker, '/eval', 'POST', {
-    loopId,
-    code,
-    timeoutMs,
-    cwd,
-    toolNames,
-  })
-
-  while (step.status !== 'done') {
-    if (step.status === 'need_tools' && Array.isArray(step.calls) && step.calls.length > 0) {
-      const results = await Promise.all(step.calls.map(c => executeHostCall($, c)))
-      step = await workerFetch<WorkerStepResponse>($, worker, '/resume', 'POST', {
-        execId: step.execId,
-        results,
-      })
-    } else {
-      step = await workerFetch<WorkerStepResponse>($, worker, '/resume', 'POST', {
-        execId: step.execId,
-        results: [],
-      })
+  const execId = crypto.randomUUID()
+  const abort = (): void => queueJob(rt, { kind: 'abort', handle: worker, execId })
+  signal.addEventListener('abort', abort)
+  try {
+    const context: string[] = []
+    let step = await stepWorker($, rt, worker, '/eval', { loopId, execId, code, timeoutMs, cwd, toolNames }, signal)
+    while (step.status !== 'done') {
+      const calls = step.status === 'need_tools' && Array.isArray(step.calls) ? step.calls : []
+      const results = calls.length > 0
+        ? await runHostCalls($, calls, agentId, signal, step.remainingMs ?? 0, context)
+        : []
+      step = await stepWorker($, rt, worker, '/resume', { execId, results }, signal)
     }
+    return { output: `${freshNotice}${step.output ?? '<repl-output><result>undefined</result></repl-output>'}`, context }
+  } finally {
+    signal.removeEventListener('abort', abort)
   }
-
-  return `${freshNotice}${step.output ?? '<repl-output><result>undefined</result></repl-output>'}`
 }
 
 declare module 'claude-code' {
@@ -450,15 +564,20 @@ export const register: Register = (on, options) => {
       : DEFAULT_MAGPIE_GATEWAY,
     defaultTimeoutMs: clampTimeout(options?.defaultTimeoutMs, DEFAULT_TIMEOUT_MS),
     workers: new Map(),
-    starting: new Map(),
+    tmpDir: '/tmp',
+    supervisor: { running: false, jobs: [] },
     registeredSessions: new Set(),
-    freshContextNotice: new Set(),
     sessionDecisions: new Map(),
   }
 
   on('session.start', async ($, e, next) => {
     const res = await next(e)
     if (await isActive($, rt.gatewayUrl)) {
+      rt.tmpDir = ((await $.env.get('TMPDIR')) || '/tmp').replace(/\/+$/, '')
+      if (!rt.supervisor.running) {
+        rt.supervisor.running = true
+        void supervise($, rt)
+      }
       const sid = await $.session.id()
       if (!rt.registeredSessions.has(sid)) {
         rt.registeredSessions.add(sid)
@@ -505,7 +624,7 @@ export const register: Register = (on, options) => {
     return { sections: [...out.sections, section] }
   }).catch(($, e, next) => next(e))
 
-  on('tool.call', { tool: CODE_TOOL }, async ($, e) => {
+  on('tool.call', { tool: CODE_TOOL }, async ($, e, next) => {
     if (!(await isCodeModeEnabled($, rt, e.agentId))) {
       return { deny: 'Code Mode is currently disabled (/code-mode on to re-enable).' }
     }
@@ -514,8 +633,8 @@ export const register: Register = (on, options) => {
       return { deny: 'code parameter must be a non-empty JavaScript string.' }
     }
     const timeoutMs = clampTimeout(raw.timeoutMs, rt.defaultTimeoutMs)
-    const output = await runCodeCall($, rt, raw.code, timeoutMs, e.agentId)
-    return { result: output }
+    const { output, context } = await runCodeCall($, rt, raw.code, timeoutMs, e.agentId, next.signal)
+    return context.length > 0 ? { result: output, context } : { result: output }
   }).catch(($, e, next) => {
     const msg = next.error?.message ?? next.error?.kind ?? 'execution error'
     $.ui.log(`magpie-code-mode: ${msg}`, { to: 'debug' })
@@ -565,7 +684,7 @@ export const register: Register = (on, options) => {
 
     if (arg === 'reset') {
       const worker = rt.workers.get(sid)
-      if (worker && worker.alive) {
+      if (worker && worker.state === 'ready') {
         await workerFetch($, worker, '/reset', 'POST', { loopId: 'main' })
         return { text: '已重置当前会话主线程的 Code Mode JS 上下文（所有已定义变量已清空）。' }
       }
@@ -574,15 +693,18 @@ export const register: Register = (on, options) => {
 
     const worker = rt.workers.get(sid)
     let workerInfo = '未启动（首次调用时按需启动）'
-    if (worker && worker.alive) {
+    if (worker && worker.state === 'ready') {
       try {
-        const ws = await workerFetch<{ evalCount: number; globals: string[]; pid: number }>(
+        const ws = await workerFetch<{ evalCount: number; globals: string[] | null; pid: number }>(
           $,
           worker,
           '/status?loopId=main',
           'GET',
         )
-        workerInfo = `运行中 (pid=${ws.pid}, 已执行 ${ws.evalCount} 次, 变量=${ws.globals.length > 0 ? ws.globals.join(', ') : '无'})`
+        const globals = ws.globals === null
+          ? '读不到（脚本正在运行同步代码）'
+          : ws.globals.length > 0 ? ws.globals.join(', ') : '无'
+        workerInfo = `运行中 (pid=${ws.pid}, 已执行 ${ws.evalCount} 次, 变量=${globals})`
       } catch {
         workerInfo = '不可达（下次调用将自动重启）'
       }

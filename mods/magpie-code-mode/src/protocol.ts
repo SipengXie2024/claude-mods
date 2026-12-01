@@ -10,7 +10,7 @@ export const SECTION_ID = 'magpie-code-mode'
 /**
  * Built-in tools replaced by the persistent JS REPL in Code Mode.
  * They are hidden from the model's top-level tool list via `tool.offer`
- * while remaining callable inside scripts through `$.tool.call`.
+ * while remaining callable inside scripts through `$.agent.call`.
  */
 export const HIDDEN_BUILTIN_TOOLS: ReadonlySet<string> = new Set([
   'Bash',
@@ -65,6 +65,17 @@ export function clampTimeout(raw: unknown, fallback: number = DEFAULT_TIMEOUT_MS
   return Math.max(1000, Math.min(MAX_TIMEOUT_MS, base))
 }
 
+/** Claude Code's Bash timeout when a call gives none. */
+export const BASH_DEFAULT_TIMEOUT_MS = 120_000
+
+/** A script's Bash call gets a timeout that ends by the script's deadline. */
+export function capBashInput(input: Record<string, unknown>, remainingMs: number): Record<string, unknown> {
+  const limit = Math.max(1, Math.floor(remainingMs))
+  const own = input['timeout']
+  const effective = typeof own === 'number' && Number.isFinite(own) && own > 0 ? own : BASH_DEFAULT_TIMEOUT_MS
+  return effective <= limit ? input : { ...input, timeout: limit }
+}
+
 export function summarizeCodeForUi(code: string): string {
   const firstNonEmpty = code
     .split('\n')
@@ -107,7 +118,7 @@ export const CODE_MODE_DECLARATIONS = `\`\`\`ts
 // Persistent JavaScript REPL globals (Code Mode for claude-magpie).
 // All file, shell, search, web, and MCP tools run through Claude Code's native tool layer.
 
-/** Tagged shell template (auto POSIX-quotes string interpolations; arrays expand to multiple args; {raw: s} splices unquoted) or plain string command $(cmd, timeoutMs?). Non-zero exit throws ShellError unless .nothrow() is chained (exit 1 from grep/rg/find/diff/test/git diff/git grep is treated as a normal outcome). */
+/** Tagged shell template (auto POSIX-quotes string interpolations; arrays expand to multiple args; {raw: s} splices unquoted) or plain string command $(cmd, timeoutMs?). Non-zero exit throws ShellError unless .nothrow() is chained; exit 1 is a normal outcome when the command the line ends with is grep/rg/find/diff/test/[/[[/git diff/git grep. .cwd() and .env() apply to the whole command line. */
 declare function $(strings: TemplateStringsArray, ...values: unknown[]): ShellPromise;
 declare function $(cmd: string, timeoutMs?: number): ShellPromise;
 declare namespace $ {
@@ -215,6 +226,8 @@ export function buildSystemPromptSection(hiddenTools: readonly string[]): string
     'The REPL is one persistent JavaScript context per conversation loop: variables, functions, and classes you define in one call stay defined in later calls. Top-level `await` works. There is no `import`, `require`, or `process` — use the globals below to interact with the workspace and tools.',
     '',
     'Batch multi-step investigation, filtering, editing, and verification into ONE script using `Promise.all(...)` whenever independent calls can run concurrently. Returning large raw text wastes context on every later turn — filter, aggregate, or use `preview(out, 2000)` inside the script, and keep full outputs in REPL variables to inspect later.',
+    '',
+    'Tool calls run as your own calls: your permission rules and working directory apply. A tool call the script starts without awaiting still finishes before the script returns, and a promise rejection nothing handles fails the script.',
     '',
     'A script returns its last expression value plus anything passed to `log(...)` (wrapped in `<repl-output>`). Promise values on a returned plain object are awaited automatically (e.g. `({ status: $\`git status\`, branches: $\`git branch\` })`). `console.*` writes to an in-memory ring buffer (`console.tail(n)` reads it back) without adding to your context. Each output part is capped at ~30,000 characters (head and tail kept).',
     '',

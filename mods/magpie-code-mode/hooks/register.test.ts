@@ -3,6 +3,7 @@ import { test, expect, mock } from 'claude-code/testing'
 import {
   CODE_TOOL,
   DEFAULT_MAGPIE_GATEWAY,
+  capBashInput,
   isHiddenByCodeMode,
   isMagpieGateway,
   summarizeCodeForUi,
@@ -95,6 +96,14 @@ test('protocol helpers classify gateway URLs, hidden tools, and UI summaries', (
   expect(isHiddenByCodeMode(CODE_TOOL)).toBe(false)
 
   expect(summarizeCodeForUi('// comment\nconst x = 1 + 2;\nx')).toBe('const x = 1 + 2;')
+})
+
+test('a script\'s Bash calls end by the script\'s deadline', () => {
+  // No timeout of its own: Bash's 2-minute default applies unless less time is left.
+  expect(capBashInput({ command: 'make' }, 300_000)).toEqual({ command: 'make' })
+  expect(capBashInput({ command: 'make' }, 30_000)).toEqual({ command: 'make', timeout: 30_000 })
+  expect(capBashInput({ command: 'make', timeout: 10_000 }, 30_000)).toEqual({ command: 'make', timeout: 10_000 })
+  expect(capBashInput({ command: 'make', timeout: 600_000 }, 45_500.7)).toEqual({ command: 'make', timeout: 45_500 })
 })
 
 test('native Claude (unset ANTHROPIC_BASE_URL): plugin stays completely silent', async ($, on) => {
@@ -201,8 +210,7 @@ test('claude-telegram Router: the main loop and its workers keep all native/chan
   })
   expect(routerPrompt.sections.some(s => s.id === 'magpie-code-mode')).toBe(false)
 
-  // Worker subagent: tg-router tells its calls apart by agentId, which a script's $.tool.call would
-  // lose, so it keeps Bash/Read and gets no Code Mode; a code call it still makes is refused.
+  // Worker subagent: it keeps Bash/Read and gets no Code Mode; a code call it still makes is refused.
   expect((await $.tool.offer({ tool: CODE_TOOL, provider: CODE_PROVIDER, for: 'list', agentId: 'worker-1' })).isOffered).toBe(false)
   expect((await $.tool.offer({ tool: 'Bash', provider: { kind: 'core' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(true)
   expect((await $.tool.offer({ tool: 'Read', provider: { kind: 'core' }, for: 'list', agentId: 'worker-1' })).isOffered).toBe(true)

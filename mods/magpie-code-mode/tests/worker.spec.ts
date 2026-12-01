@@ -2,6 +2,7 @@ import { describe, test, expect, afterAll } from 'bun:test'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { exit1IsNormal, wrapCommand } from '../src/shell.mjs'
 
 const workerPath = path.resolve(import.meta.dir, '../src/worker.mjs')
 const sockPath = path.join(os.tmpdir(), `magpie-cm-test-${process.pid}-${Date.now()}.sock`)
@@ -44,6 +45,7 @@ async function req<T>(endpoint: string, method: 'GET' | 'POST', body?: unknown):
 async function runWithRealHost(code: string, loopId = 'main', timeoutMs = 15_000) {
   let step: any = await req('/eval', 'POST', {
     loopId,
+    execId: crypto.randomUUID(),
     code,
     timeoutMs,
     cwd: workDir,
@@ -59,10 +61,6 @@ async function runWithRealHost(code: string, loopId = 'main', timeoutMs = 15_000
     }
     const results = await Promise.all(
       calls.map(async (c: any) => {
-        if (c.kind === 'sleep') {
-          await Bun.sleep(c.ms ?? 0)
-          return { id: c.id, value: { ok: true } }
-        }
         if (c.kind === 'fs_exists') {
           return { id: c.id, value: { exists: fs.existsSync(c.path) } }
         }
@@ -229,4 +227,167 @@ describe('magpie-code-mode worker', () => {
     const afterReset = await runWithRealHost(`typeof count`)
     expect(afterReset.output).toContain('undefined')
   })
+
+  test('a script stuck in synchronous code after an await is stopped at its timeout; only its own loop loses its variables', async () => {
+    await runWithRealHost(`const keep = 5`, 'sync-other')
+    await runWithRealHost(`const lost = 1`, 'sync-stuck')
+    const started = Date.now()
+    const stuck = await runWithRealHost(`await null; while (true) {}`, 'sync-stuck', 1500)
+    expect(Date.now() - started).toBeLessThan(6000)
+    expect(stuck.isError).toBe(true)
+    expect(stuck.output).toContain('timed out after 1500 ms while running synchronous code')
+    expect((await req<{ ok: boolean }>('/health', 'GET')).ok).toBe(true)
+
+    const after = await runWithRealHost(`typeof lost`, 'sync-stuck')
+    expect(after.output).toContain('This REPL context is new')
+    expect(after.output).toContain('<result>\nundefined\n</result>')
+    const other = await runWithRealHost(`keep`, 'sync-other')
+    expect(other.output).toContain('<result>\n5\n</result>')
+  }, 15_000)
+
+  test('a rejection nobody handles fails the script and the worker keeps serving', async () => {
+    const shell = await runWithRealHost("$`exit 3`; await sleep(50); 'after'", 'reject')
+    expect(shell.isError).toBe(true)
+    expect(shell.output).toContain('Unhandled promise rejection: ShellError: Exit code 3')
+
+    const bare = await runWithRealHost("Promise.reject(new Error('bare')); 'sync-after'", 'reject')
+    expect(bare.isError).toBe(true)
+    expect(bare.output).toContain('Unhandled promise rejection: Error: bare')
+
+    const handledLater = await runWithRealHost("const p = $`exit 3`; await sleep(50); await p.catch(e => 'caught ' + e.exitCode)", 'reject')
+    expect(handledLater.isError).toBe(false)
+    expect(handledLater.output).toContain('caught 3')
+    expect((await req<{ ok: boolean }>('/health', 'GET')).ok).toBe(true)
+  })
+
+  test('tool calls a script starts without awaiting still run before it reports done', async () => {
+    const target = path.join(workDir, 'unawaited.txt')
+    const r = await runWithRealHost(`write(${JSON.stringify(target)}, 'hi'); log('done')`, 'unawaited')
+    expect(r.isError).toBe(false)
+    expect(r.output).toContain('<log>\ndone\n</log>')
+    expect(fs.readFileSync(target, 'utf8')).toBe('hi')
+  })
+
+  test('a returned script is not held by a sleep it raced, and keeps its result when unawaited calls outlive its timeout', async () => {
+    const started = Date.now()
+    const raced = await runWithRealHost('await Promise.race([sleep(60000), Promise.resolve(1)])', 'race', 5000)
+    expect(Date.now() - started).toBeLessThan(2000)
+    expect(raced.isError).toBe(false)
+    expect(raced.output).toContain('<result>\n1\n</result>')
+
+    const execId = crypto.randomUUID()
+    const first: any = await req('/eval', 'POST', {
+      loopId: 'outlive', execId, code: `write(${JSON.stringify(path.join(workDir, 'late.txt'))}, 'x'); 'kept'`, timeoutMs: 1000, cwd: workDir,
+    })
+    expect(first.status).toBe('need_tools')
+    await Bun.sleep(1200)
+    const done: any = await req('/resume', 'POST', { execId, results: [] })
+    expect(done.status).toBe('done')
+    expect(done.output).toContain('<result>\nkept\n</result>')
+    expect(done.output).toContain('1 call(s) it started without awaiting (Write) had not finished at its 1000 ms timeout')
+  })
+
+  test('exit 1 is a normal outcome only when the command the line ends with is grep-like', async () => {
+    expect(exit1IsNormal('[ -f x ]')).toBe(true)
+    expect(exit1IsNormal('[[ -n "$x" ]]')).toBe(true)
+    expect(exit1IsNormal('cat f | grep -q zz')).toBe(true)
+    expect(exit1IsNormal('cd d && git -C repo diff --quiet')).toBe(true)
+    expect(exit1IsNormal('FOO=1 env -i A=b grep x f # note')).toBe(true)
+    expect(exit1IsNormal('rg -q expect tests && bun test ./tests/fail.test.ts')).toBe(false)
+    expect(exit1IsNormal('grep x f; echo done')).toBe(false)
+    expect(exit1IsNormal("echo 'a && grep'")).toBe(false)
+    expect(exit1IsNormal('ls 2>&1 | grep -c x')).toBe(true)
+
+    const r = await runWithRealHost(`({
+      bracket: (await $\`[ -f /nonexistent ]\`).exitCode,
+      chained: await $\`grep -q ALPHA a.txt && bash -c 'echo FAILED; exit 1'\`.then(() => 'no throw', e => 'threw ' + e.exitCode),
+    })`, 'exit1')
+    expect(r.isError).toBe(false)
+    expect(r.output).toContain('bracket: 1')
+    expect(r.output).toContain("chained: 'threw 1'")
+  })
+
+  test('.cwd() and .env() apply to the whole command, comments and compound commands included', async () => {
+    expect(wrapCommand('ls', {})).toBe('ls')
+    const r = await runWithRealHost(`({
+      comment: (await $\`pwd # where\`.cwd('/tmp').text()).trim(),
+      env: (await $\`echo A=$A; bash -c 'echo B=$A'\`.env({ A: 'x y' }).text()).trim(),
+      compound: (await $\`for i in 1 2; do echo $i$A; done\`.cwd('/tmp').env({ A: 'z' }).text()).trim(),
+    })`, 'wrap')
+    expect(r.isError).toBe(false)
+    expect(r.output).toContain("comment: '/tmp'")
+    expect(r.output).toContain("env: 'A=x y\\nB=x y'")
+    expect(r.output).toContain("compound: '1z\\n2z'")
+  })
+
+  test('an abort ends a waiting script at once and one stuck in synchronous code resets only its loop', async () => {
+    const execId = crypto.randomUUID()
+    // The test never answers the Bash call, so the script waits on the host.
+    const first: any = await req('/eval', 'POST', {
+      loopId: 'abort-wait', execId, code: "globalThis.before = 1; await Bash({ command: 'true' }); globalThis.after = 1", timeoutMs: 60_000, cwd: workDir,
+    })
+    expect(first.status).toBe('need_tools')
+    expect(first.remainingMs).toBeGreaterThan(50_000)
+    expect(first.remainingMs).toBeLessThanOrEqual(60_000)
+    const aborted: any = await req('/abort', 'POST', { execId })
+    expect(aborted.status).toBe('done')
+    expect(aborted.output).toContain('REPL script aborted.')
+    const kept = await runWithRealHost('[typeof before, typeof after]', 'abort-wait')
+    expect(kept.output).toContain("[ 'number', 'undefined' ]")
+
+    const spinId = crypto.randomUUID()
+    const spinning = req<any>('/eval', 'POST', { loopId: 'abort-spin', execId: spinId, code: 'await null; while (true) {}', timeoutMs: 60_000, cwd: workDir })
+    await Bun.sleep(300)
+    const started = Date.now()
+    const stopped: any = await req('/abort', 'POST', { execId: spinId })
+    expect(Date.now() - started).toBeLessThan(3000)
+    expect(stopped.output).toContain('aborted while running synchronous code')
+    expect((await spinning).status).toBe('done')
+    const fresh = await runWithRealHost('1 + 1', 'abort-spin')
+    expect(fresh.output).toContain('This REPL context is new')
+  })
+
+  test('a newer script in a loop ends the unfinished one', async () => {
+    const execId = crypto.randomUUID()
+    const first: any = await req('/eval', 'POST', { loopId: 'supersede', execId, code: "await Bash({ command: 'true' }); 1", timeoutMs: 60_000, cwd: workDir })
+    expect(first.status).toBe('need_tools')
+    const second = await runWithRealHost('2 + 2', 'supersede')
+    expect(second.output).toContain('<result>\n4\n</result>')
+    const resumed: any = await req('/resume', 'POST', { execId, results: [{ id: first.calls[0].id, value: { result: { stdout: '', stderr: '' } } }] })
+    expect(resumed.status).toBe('done')
+    expect(resumed.output).toContain('started in this loop before it finished')
+  })
 })
+
+describe('magpie-code-mode worker lifetime', () => {
+  test('SIGTERM ends the worker while a loop spins', async () => {
+    const sock = path.join(os.tmpdir(), `magpie-cm-term-${process.pid}-${Date.now()}.sock`)
+    const child = Bun.spawn(['bun', workerPath, sock, token], { stdout: 'pipe', stderr: 'pipe' })
+    const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
+    let buf = ''
+    while (!buf.includes('READY')) buf += new TextDecoder().decode((await reader.read()).value)
+    void fetch('http://localhost/eval', {
+      method: 'POST',
+      unix: sock,
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ loopId: 'main', execId: 'spin', code: 'await null; while (true) {}', timeoutMs: 60_000 }),
+    } as RequestInit).catch(() => undefined)
+    await Bun.sleep(500)
+    child.kill('SIGTERM')
+    expect(await Promise.race([child.exited, Bun.sleep(3000).then(() => 'still running')])).toBe(0)
+    expect(fs.existsSync(sock)).toBe(false)
+  })
+
+  test('the worker exits once the process that started it is gone', async () => {
+    const sock = path.join(os.tmpdir(), `magpie-cm-orphan-${process.pid}-${Date.now()}.sock`)
+    const parent = Bun.spawn(['bash', '-c', `bun ${workerPath} ${sock} ${token} >/dev/null 2>&1 & echo $!; sleep 1`], { stdout: 'pipe' })
+    const pid = Number((await new Response(parent.stdout).text()).trim())
+    await parent.exited
+    const alive = () => { try { process.kill(pid, 0); return true } catch { return false } }
+    expect(alive()).toBe(true)
+    const deadline = Date.now() + 9000
+    while (alive() && Date.now() < deadline) await Bun.sleep(200)
+    expect(alive()).toBe(false)
+  }, 15_000)
+})
+
