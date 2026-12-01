@@ -646,3 +646,8 @@ Probe hooks in the same session (/tmp/mt-e2e-qg8n), a second `claude-magpie` ses
 - **Router 判断改读 tg-router 的状态**：magpie-code-mode 原来用 `MAGPIE_TASKS_ROLE=router`（claude-telegram 启动脚本设置）认 Router 主线程，现在主线程和 worker 都只看 `$.state` `tg-router.gatesMainLoop`。启动脚本每次把 tg-router 复制一份再加载，仓库里的改动不会让运行中的 Router 重新加载，所以这个状态不会在会话中途丢失。实测 Router 会话 `0e75b4f6` 主线程与 worker 都没有 Code Mode、都有 Bash；普通 claude-magpie 会话照常开启 Code Mode。
 - **仓库外的改动**：`~/.local/bin/claude-magpie` 原是 `mods/magpie-tasks/bin/claude-magpie`（为长期任务把窗口交给后台会话），现在只有 `exec magpie claude run "$@"`；`~/.local/bin/claude-telegram` 换成仓库里新的 `claude-telegram.local-bin`。
 - **验证**：jev 222、tg-router 71（另加 `tsc` 通过）、magpie-code-mode 11、magpie-subagent-model 15 个测试全过；tg-router 的 `e2e/reply-routing.sh` 通过（`follow-ups ['879', '881']`，`refused as the Router: False`）。
+
+## 2026-12-01 — magpie-subagent-model 只认指令开头的控制行
+
+- **问题（代码审查发现，已复现）**：`[model …]`、`[effort …]` 的正则带 `/m`，会匹配指令里任意一行。tg-router 把用户的 Telegram 原话原样接在 worker 指令末尾，所以原话里一行 `[effort ultra]` 会让这条消息永远派不出去（`Unknown effort level`），一行 `[model codex/…]` 会把 worker 悄悄换成那个模型，并把这一行从指令里删掉。复现：对一段 tg-router 风格的指令调用 `parseEffortDirective`/`parseModelDirective`，修复前得到 `{ok:false, raw:'ultra'}` 和 `codex/gpt-6.2-astra`。
+- **修复**：只解析指令开头连续的控制行（中间允许空行），遇到第一行正文就停；识别、删除和改写都限定在这一段。实测：正文里引用 `[effort ultra]` 的 Agent 调用正常启动（`QUOTE_OK`）；开头写 `[model claude/claude-sonnet-5-5]`、`[effort low]` 的子代理照常跑在 Sonnet、`low`。

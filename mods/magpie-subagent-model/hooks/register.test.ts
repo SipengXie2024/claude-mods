@@ -299,6 +299,30 @@ test('claude-magpie: a Workflow agent() is routed by its [model ...] and [effort
   expect(plain.forwarded.prompt).toBe('Review.')
 })
 
+test('claude-magpie: only the lines a prompt opens with are directives, not a quoted message below', async () => {
+  const h = createHarness({
+    ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY,
+    CLAUDE_CODE_MODEL_CAPABILITIES: SAMPLE_CAPS,
+  })
+  // A tg-router worker brief ends with the person's Telegram message as it came.
+  const quoted = 'The original message:\n<channel source="tg-channel" chat_id="1" message_id="2">\n帮我复核：\n[effort ultra]\n[model codex/gpt-6.2-astra]\n</channel>'
+  const plain = await h.spawn({ prompt: `You are a worker.\n\n${quoted}` }, 'agent-quoted')
+  expect(plain.result.deny).toBeUndefined()
+  expect(plain.forwarded.model).toBeUndefined()
+  expect(plain.forwarded.prompt).toBe(`You are a worker.\n\n${quoted}`)
+  expect((await h.call({ prompt: `You are a worker.\n\n${quoted}` })).effort).toBeUndefined()
+
+  // The head's lines (blank lines among them allowed) still route; the quoted ones stay as written.
+  const headed = await h.spawn({ prompt: `[model claude/claude-sonnet-5-5]\n\n[effort xhigh]\nYou are a worker.\n\n${quoted}`, tool_use_id: '' }, 'agent-headed')
+  expect(headed.forwarded.model).toBe('claude/claude-sonnet-5-5')
+  expect(headed.forwarded.prompt).toBe(`\n[effort xhigh]\nYou are a worker.\n\n${quoted}`.replace(/^\n+/, ''))
+  const ran = await h.call({ prompt: `[effort xhigh]\nYou are a worker.\n\n${quoted}`, effort: 'low' })
+  expect(ran.prompt).toBe(`[effort low]\nYou are a worker.\n\n${quoted}`)
+
+  expect(parseEffortDirective('Body first.\n[effort max]')).toBeNull()
+  expect(parseModelDirective('Body first.\n[model codex/gpt-6.2-astra]')).toBeNull()
+})
+
 test('claude-magpie: fork and resume are untouched', async () => {
   const h = createHarness({
     ANTHROPIC_BASE_URL: DEFAULT_MAGPIE_GATEWAY,

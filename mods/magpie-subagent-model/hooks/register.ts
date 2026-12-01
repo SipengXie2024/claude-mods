@@ -35,6 +35,8 @@ export const DEFAULT_MAGPIE_GATEWAY = 'http://127.0.0.1:3425'
 
 const MODEL_LINE = /^[ \t]*\[model(?::|\s+)\s*([A-Za-z0-9][A-Za-z0-9._/-]*(?:\[1m\])?)\s*\][ \t]*$/m
 const EFFORT_LINE = /^[ \t]*\[effort(?::|\s+)\s*([A-Za-z0-9._-]+)\s*\][ \t]*$/mi
+const MODEL_LINE_ALONE = new RegExp(MODEL_LINE.source)
+const EFFORT_LINE_ALONE = new RegExp(EFFORT_LINE.source, 'i')
 const ONE_M = /\[1m\]$/i
 const CODEX_MODEL = /^codex\//i
 export const SEND_MESSAGE_TOOL = 'SendMessage'
@@ -58,9 +60,26 @@ export interface ParsedModelDirective {
   prompt: string
 }
 
-/** Extract `[model <id>]` or `[model: <id>]` on a line of its own and return the cleaned prompt. */
+/**
+ * Where a prompt's head ends: the run of `[model ...]` and `[effort ...]` lines
+ * it opens with, blank lines among them included. Only these are directives: a
+ * brief can quote a person's message further down (tg-router appends the
+ * Telegram text as it came), and a line there is that person's text.
+ */
+function headEnd(prompt: string): number {
+  let pos = 0
+  while (pos < prompt.length) {
+    const nl = prompt.indexOf('\n', pos)
+    const line = prompt.slice(pos, nl === -1 ? prompt.length : nl).replace(/\r$/, '')
+    if (line.trim() !== '' && !MODEL_LINE_ALONE.test(line) && !EFFORT_LINE_ALONE.test(line)) break
+    pos = nl === -1 ? prompt.length : nl + 1
+  }
+  return pos
+}
+
+/** Extract a `[model <id>]` or `[model: <id>]` line of the prompt's head and return the cleaned prompt. */
 export function parseModelDirective(prompt: string): ParsedModelDirective | null {
-  const m = MODEL_LINE.exec(prompt)
+  const m = MODEL_LINE.exec(prompt.slice(0, headEnd(prompt)))
   if (!m) return null
   const model = m[1]!.trim()
   const before = prompt.slice(0, m.index)
@@ -75,9 +94,9 @@ export type ParsedEffortDirective =
   | { ok: true; effort: EffortLevel; rawLine: string; index: number }
   | { ok: false; raw: string }
 
-/** Parse a standalone `[effort <level>]` or `[effort: <level>]` line (does not strip it). */
+/** Parse an `[effort <level>]` or `[effort: <level>]` line of the prompt's head (does not strip it). */
 export function parseEffortDirective(prompt: string): ParsedEffortDirective | null {
-  const m = EFFORT_LINE.exec(prompt)
+  const m = EFFORT_LINE.exec(prompt.slice(0, headEnd(prompt)))
   if (!m) return null
   const raw = m[1]!.trim().toLowerCase()
   if ((EFFORT_LEVELS as readonly string[]).includes(raw)) {
@@ -87,7 +106,8 @@ export function parseEffortDirective(prompt: string): ParsedEffortDirective | nu
 }
 
 function replaceEffortLine(prompt: string, effort: EffortLevel): string {
-  return prompt.replace(EFFORT_LINE, `[effort ${effort}]`)
+  const end = headEnd(prompt)
+  return prompt.slice(0, end).replace(EFFORT_LINE, `[effort ${effort}]`) + prompt.slice(end)
 }
 
 /** A Magpie model ID of the Codex subscription (`codex/gpt-6.2-astra`, `[1m]` or not). */
