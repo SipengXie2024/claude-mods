@@ -35,6 +35,7 @@ function wireHost(on: any) {
     registeredCommands,
     store,
     invalidated,
+    tools,
     sid: 'sess-cm-1',
     messages: [] as unknown[],
     messagesError: false,
@@ -60,7 +61,7 @@ function wireHost(on: any) {
     registeredCommands.push(e.name)
     return { value: { command: e.name } }
   })
-  on('tool.list', () => ({ value: tools }))
+  on('tool.list', () => ({ value: host.tools }))
   on('tool.offer', () => ({ isOffered: true }))
   on('prompt.compose', () => ({ sections: [{ id: 'base', text: 'Base prompt', scope: 'session' }] }))
   on('ui.invalidate', (_: any, e: any) => {
@@ -398,4 +399,38 @@ test('restricted subagent types (code-editor, code-reader, Explore) keep built-i
   // Unrestricted general-purpose subagent gets Code Mode and hides Bash/Read.
   expect((await $.tool.offer({ tool: CODE_TOOL, provider: { kind: 'plugin', plugin: 'magpie-code-mode' }, for: 'list', agentId: 'sub-2', subagentType: 'general-purpose' })).isOffered).toBe(true)
   expect((await $.tool.offer({ tool: 'Bash', provider: { kind: 'core' }, for: 'list', agentId: 'sub-2', subagentType: 'general-purpose' })).isOffered).toBe(false)
+})
+
+test('prompt.compose injects native output-cost guidance and omits declarations for tools absent from the session', async ($, on) => {
+  mock.env(on, MAGPIE_ENV)
+  const host = wireHost(on)
+  host.tools = [
+    { name: 'Bash', description: 'Run shell command', mcp: false },
+    { name: 'Read', description: 'Read a file', mcp: false },
+    { name: 'Edit', description: 'Edit a file', mcp: false },
+    { name: 'Write', description: 'Write a file', mcp: false },
+    { name: 'Agent', description: 'Spawn subagent', mcp: false },
+    { name: CODE_TOOL, description: 'Code Mode REPL', mcp: true },
+  ]
+
+  await $.session.start({ cwd: '/tmp', isInteractive: true, surface: 'terminal' })
+
+  const composed = await $.prompt.compose({
+    model: 'hakimi/gemini-4-neon',
+    promptModel: 'hakimi/gemini-4-neon',
+    surfaces: ['terminal'],
+    tools: [CODE_TOOL, 'Agent'],
+    outputStyle: null,
+    traits: [],
+  })
+  const sectionText = composed.sections.find(s => s.id === 'magpie-code-mode')!.text
+  expect(sectionText).toContain('About 150 lines of output cost as much as one more call')
+  expect(sectionText).toContain('30,000 characters')
+  expect(sectionText).toContain('preview(out, 2000)')
+  expect(sectionText).toContain('tools.list()')
+  expect(sectionText).toContain('declare function Bash(')
+  expect(sectionText).toContain('declare function Read(')
+  expect(sectionText).not.toContain('declare function Glob(')
+  expect(sectionText).not.toContain('declare function Grep(')
+  expect(sectionText).not.toContain('declare function WebFetch(')
 })

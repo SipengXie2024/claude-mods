@@ -343,7 +343,8 @@ async function ensureWorker($: EngineInterface, rt: Runtime, sid: string): Promi
     }),
   }
   rt.workers.set(sid, handle)
-  queueJob(rt, { kind: 'spawn', handle, argv: ['bun', `${$.plugin.root}/src/worker.mjs`, sockPath, token], settle })
+  const uncutDir = `${rt.tmpDir}/magpie-cm-uncut-${sid.slice(0, 8)}`
+  queueJob(rt, { kind: 'spawn', handle, argv: ['bun', `${$.plugin.root}/src/worker.mjs`, sockPath, token, uncutDir], settle })
   await awaitReady($, rt, handle)
   return { worker: handle, isFresh: existing !== undefined }
 }
@@ -615,10 +616,11 @@ export const register: Register = (on, options) => {
     if (!e.tools.includes(CODE_TOOL)) return out
     if (out.sections.some(s => s.id === SECTION_ID)) return out
     const listed = await $.tool.list()
-    const hidden = listed.map(t => t.name).filter(isHiddenByCodeMode)
+    const available = listed.map(t => t.name).filter(n => n !== CODE_TOOL)
+    const hidden = available.filter(isHiddenByCodeMode)
     const section: PromptComposeSection = {
       id: SECTION_ID,
-      text: buildSystemPromptSection(hidden),
+      text: buildSystemPromptSection(hidden, available),
       scope: 'session',
     }
     return { sections: [...out.sections, section] }

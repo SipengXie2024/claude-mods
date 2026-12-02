@@ -8,11 +8,12 @@ const workerPath = path.resolve(import.meta.dir, '../src/worker.mjs')
 const sockPath = path.join(os.tmpdir(), `magpie-cm-test-${process.pid}-${Date.now()}.sock`)
 const token = `tok-${crypto.randomUUID()}`
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-cm-work-'))
+const uncutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-cm-uncut-'))
 
 let proc: ReturnType<typeof Bun.spawn> | null = null
 
 async function startWorker() {
-  proc = Bun.spawn(['bun', workerPath, sockPath, token], {
+  proc = Bun.spawn(['bun', workerPath, sockPath, token, uncutDir], {
     stdout: 'pipe',
     stderr: 'pipe',
   })
@@ -42,14 +43,14 @@ async function req<T>(endpoint: string, method: 'GET' | 'POST', body?: unknown):
 }
 
 // Real host bridge backed by real filesystem and real Bun.spawnSync for Bash.
-async function runWithRealHost(code: string, loopId = 'main', timeoutMs = 15_000) {
+async function runWithRealHost(code: string, loopId = 'main', timeoutMs = 15_000, toolNames: string[] = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep']) {
   let step: any = await req('/eval', 'POST', {
     loopId,
     execId: crypto.randomUUID(),
     code,
     timeoutMs,
     cwd: workDir,
-    toolNames: ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep'],
+    toolNames,
   })
   let toolRounds = 0
   let maxBatch = 0
@@ -138,6 +139,9 @@ afterAll(async () => {
     fs.rmSync(workDir, { recursive: true, force: true })
   } catch {}
   try {
+    fs.rmSync(uncutDir, { recursive: true, force: true })
+  } catch {}
+  try {
     fs.unlinkSync(sockPath)
   } catch {}
 })
@@ -197,6 +201,7 @@ describe('magpie-code-mode worker', () => {
         afterEdit,
         shellOut: $\`printf %s \${"hello 'world'"}\`.text(),
         grepNoMatch: $\`grep -q ZZZZ a.txt\`,
+        grepExitCode: (await $\`grep -q ZZZZ a.txt\`).exitCode,
       });
     `)
     expect(r.isError).toBe(false)
@@ -207,7 +212,8 @@ describe('magpie-code-mode worker', () => {
     expect(r.output).toContain('ALPHA 1')
     expect(r.output).toContain('BETA 2')
     expect(r.output).toContain("hello 'world'")
-    expect(r.output).toContain('exitCode: 1')
+    expect(r.output).toContain('[exit 1] exit 1 treated as normal command outcome')
+    expect(r.output).toContain('grepExitCode: 1')
   })
 
   test('isolates subagent loops, supports console ring buffer & preview, and resets cleanly', async () => {
@@ -221,7 +227,8 @@ describe('magpie-code-mode worker', () => {
     expect(sub.output).toContain('hasMainCount: false')
     expect(sub.output).toContain('line-1')
     expect(sub.output).toContain('[warn] line-2')
-    expect(sub.output).toContain('abcde')
+    expect(sub.output).toContain('abcde…[+5 chars]')
+    expect(sub.output).toContain('[console.log wrote 2 lines to the console ring, not to this output — use self.log(...) for output you want to see, or read the ring with console.tail()]')
 
     await req('/reset', 'POST', { loopId: 'main' })
     const afterReset = await runWithRealHost(`typeof count`)
@@ -315,9 +322,178 @@ describe('magpie-code-mode worker', () => {
       compound: (await $\`for i in 1 2; do echo $i$A; done\`.cwd('/tmp').env({ A: 'z' }).text()).trim(),
     })`, 'wrap')
     expect(r.isError).toBe(false)
-    expect(r.output).toContain("comment: '/tmp'")
-    expect(r.output).toContain("env: 'A=x y\\nB=x y'")
-    expect(r.output).toContain("compound: '1z\\n2z'")
+    expect(r.output).toContain('comment:\n/tmp')
+    expect(r.output).toContain('env:\nA=x y\nB=x y')
+    expect(r.output).toContain('compound:\n1z\n2z')
+  })
+
+  test('matches native Claude Code 60/40 truncation, per-field elision, uncut spill file, ShellOutput unwrapping, spill read-back, and tools.list()', async () => {
+    // 1. Per-field formatting & independent 30,000-char 60/40 truncation + uncut file
+    const fieldRes = await runWithRealHost([
+      "const big = 'H'.repeat(18_000) + 'MIDDLE_MARKER' + 'T'.repeat(18_000);",
+      "({ big, small: 'kept-whole', shell: $`printf %s ok` });",
+    ].join('\n'), 'native-fmt')
+    expect(fieldRes.isError).toBe(false)
+    expect(fieldRes.output).toContain('Part of this output was cut. The uncut text is saved to: ')
+    expect(fieldRes.output).toContain('... [big: 30000 of 36013 chars shown. If a variable holds the whole value, slice or search it there instead of getting it again] ...')
+    expect(fieldRes.output).not.toContain('MIDDLE_MARKER')
+    expect(fieldRes.output).toContain('small:\nkept-whole')
+    expect(fieldRes.output).toContain('shell:\nok')
+    const uncutMatch = /saved to: (\S+)/.exec(fieldRes.output)
+    expect(uncutMatch).not.toBeNull()
+    const uncutPath = uncutMatch![1]
+    expect(fs.existsSync(uncutPath)).toBe(true)
+    expect(fs.statSync(uncutPath).mode & 0o777).toBe(0o600)
+    const uncutBody = fs.readFileSync(uncutPath, 'utf8')
+    expect(uncutBody).toContain('MIDDLE_MARKER')
+    expect(uncutBody).toContain('kept-whole')
+
+    // 2. Single long log() uses 60/40 middle elision and preserves full text in uncut file
+    const logRes = await runWithRealHost("log('A'.repeat(20_000) + 'HIDDEN_LOG_PART' + 'Z'.repeat(15_000));", 'native-fmt')
+    expect(logRes.isError).toBe(false)
+    expect(logRes.output).toContain('... [5015 chars elided] ...')
+    expect(logRes.output).not.toContain('HIDDEN_LOG_PART')
+    const logUncut = /saved to: (\S+)/.exec(logRes.output)![1]
+    expect(fs.readFileSync(logUncut, 'utf8')).toContain('HIDDEN_LOG_PART')
+
+    // 3. Nested long string in mixed object writes [see long text 1 below] in uncut file and leaks no internal token
+    const nestedRes = await runWithRealHost("({ n: 7, nested: 'P'.repeat(20_000) + 'NESTED_SECRET' + 'Q'.repeat(15_000) });", 'native-fmt')
+    expect(nestedRes.isError).toBe(false)
+    expect(nestedRes.output).toContain('chars elided] ...')
+    expect(nestedRes.output).not.toContain('NESTED_SECRET')
+    const nestedUncut = fs.readFileSync(/saved to: (\S+)/.exec(nestedRes.output)![1], 'utf8')
+    expect(nestedUncut).toContain('[see long text 1 below]')
+    expect(nestedUncut).toContain('long text 1:\n')
+    expect(nestedUncut).toContain('NESTED_SECRET')
+
+    // 4. Silent console.log notice is suppressed when log() is also called
+    const quietConsole = await runWithRealHost("console.log('bg-only'); log('visible');", 'native-fmt')
+    expect(quietConsole.output).toContain('<log>\nvisible\n</log>')
+    expect(quietConsole.output).not.toContain('console ring')
+
+    // 5. tools.list() and syncToolGlobals exclude tools absent from the session
+    const toolsRes = await runWithRealHost("({ hasGlob: typeof Glob, hasBash: typeof Bash, list: tools.list() });", 'native-tools', 15_000, ['Bash', 'Read', 'Edit', 'Write'])
+    expect(toolsRes.isError).toBe(false)
+    expect(toolsRes.output).toContain("hasGlob: 'undefined'")
+    expect(toolsRes.output).toContain("hasBash: 'function'")
+    expect(toolsRes.output).toContain("'Bash'")
+    expect(toolsRes.output).not.toContain("'Glob'")
+
+    // 6. Direct $`...`.text() reads full spilled file when host Bash truncates stdout to rawOutputPath, and preview() formats native header
+    const spillFile = path.join(workDir, 'bash-spill.txt')
+    const fullSpill = 'LINE1\n' + 'X'.repeat(40_000) + '\nTAIL_SPILL_END'
+    fs.writeFileSync(spillFile, fullSpill, 'utf8')
+    const spillExecId = crypto.randomUUID()
+    const s1: any = await req('/eval', 'POST', {
+      loopId: 'native-spill',
+      execId: spillExecId,
+      code: "const [full, obj] = await Promise.all([$`echo big`.text(), $`echo big`]); ({ fullLen: full.length, hasTail: full.includes('TAIL_SPILL_END'), prev: preview(obj, 20) });",
+      timeoutMs: 15_000,
+      cwd: workDir,
+      toolNames: ['Bash'],
+    })
+    expect(s1.status).toBe('need_tools')
+    expect(s1.calls.length).toBe(2)
+    const spillPayload = {
+      result: {
+        stdout: fullSpill.slice(0, 100),
+        stderr: '',
+        rawOutputPath: spillFile,
+        persistedOutputSize: Buffer.byteLength(fullSpill, 'utf8'),
+      },
+    }
+    const s2: any = await req('/resume', 'POST', {
+      execId: spillExecId,
+      results: s1.calls.map((c: any) => ({ id: c.id, value: spillPayload })),
+    })
+    expect(s2.status).toBe('done')
+    expect(s2.isError).toBe(false)
+    expect(s2.output).toContain('fullLen: ' + fullSpill.length)
+    expect(s2.output).toContain('hasTail: true')
+    expect(s2.output).toContain('Output too large (')
+    expect(s2.output).toContain('Full output saved to: ' + spillFile)
+
+    // 7. Regression checks: user globals matching absent built-ins survive syncToolGlobals, Object.hasOwn(tools, absent) is false, sparse/huge arrays stay fast, log(obj) and Map keep uncut text, log('') suppresses consoleNote, preview(obj, 2000) keeps '...' and file size, denied .nothrow() has whole/toString, and missing spill fails fast
+    const userGlobal1 = await runWithRealHost("const Glob = { custom: 42 }; ({ ownAbsent: Object.hasOwn(tools, 'Glob'), ownPresent: Object.hasOwn(tools, 'Bash') });", 'native-tools', 15_000, ['Bash', 'Read', 'mcp__demo__ping'])
+    expect(userGlobal1.isError).toBe(false)
+    expect(userGlobal1.output).toContain('ownAbsent: false')
+    expect(userGlobal1.output).toContain('ownPresent: true')
+    const userGlobal2 = await runWithRealHost("({ globVal: Glob.custom, staleMcp: typeof mcp__demo__ping });", 'native-tools', 15_000, ['Bash', 'Read'])
+    expect(userGlobal2.isError).toBe(false)
+    expect(userGlobal2.output).toContain('globVal: 42')
+    expect(userGlobal2.output).toContain("staleMcp: 'undefined'")
+
+    const sparseRes = await runWithRealHost("const a = []; a[0] = 'first'; a[5_000_000] = 'x'.repeat(40_000); a;", 'native-fmt')
+    expect(sparseRes.isError).toBe(false)
+    expect(sparseRes.output).toContain("'first'")
+    expect(sparseRes.output).not.toContain('Part of this output was cut')
+
+    const logObjRes = await runWithRealHost("log({ n: 1, big: 'A'.repeat(20_000) + 'LOG_OBJ_SECRET' + 'B'.repeat(20_000) });", 'native-fmt')
+    expect(logObjRes.isError).toBe(false)
+    const logObjUncut = fs.readFileSync(/saved to: (\S+)/.exec(logObjRes.output)![1], 'utf8')
+    expect(logObjUncut).toContain('LOG_OBJ_SECRET')
+
+    const mapRes = await runWithRealHost("new Map([['k', 'A'.repeat(35_000) + 'MAP_SECRET' + 'B'.repeat(35_000)]]);", 'native-fmt')
+    expect(mapRes.isError).toBe(false)
+    const mapUncut = fs.readFileSync(/saved to: (\S+)/.exec(mapRes.output)![1], 'utf8')
+    expect(mapUncut).toContain('MAP_SECRET')
+
+    const emptyLogRes = await runWithRealHost("console.log('bg'); log('');", 'native-fmt')
+    expect(emptyLogRes.output).toContain('<log>\n\n</log>')
+    expect(emptyLogRes.output).not.toContain('console ring')
+    expect(emptyLogRes.output).not.toContain('<result>undefined</result>')
+
+    // Spilled output without persistedOutputSize still reports actual file size and '...' for preview(obj, 2000)
+    const spill2Id = crypto.randomUUID()
+    const p1: any = await req('/eval', 'POST', {
+      loopId: 'native-spill',
+      execId: spill2Id,
+      code: "const obj = await $`echo big`; const p2000 = preview(obj, 2000); ({ p2000, bytes: obj.bytes, hasEllipsis: p2000.endsWith('\\n...') });",
+      timeoutMs: 15_000,
+      cwd: workDir,
+      toolNames: ['Bash'],
+    })
+    const p2: any = await req('/resume', 'POST', {
+      execId: spill2Id,
+      results: [{ id: p1.calls[0].id, value: { result: { stdout: fullSpill.slice(0, 100), stderr: '', rawOutputPath: spillFile } } }],
+    })
+    expect(p2.isError).toBe(false)
+    expect(p2.output).toContain('Output too large (39.1 KiB)')
+    expect(p2.output).toContain('hasEllipsis: true')
+
+    // Missing spill file fails fast instead of returning truncated stdout
+    const missId = crypto.randomUUID()
+    const m1: any = await req('/eval', 'POST', {
+      loopId: 'native-spill',
+      execId: missId,
+      code: "await $`echo missing`.text()",
+      timeoutMs: 15_000,
+      cwd: workDir,
+      toolNames: ['Bash'],
+    })
+    const m2: any = await req('/resume', 'POST', {
+      execId: missId,
+      results: [{ id: m1.calls[0].id, value: { result: { stdout: 'partial', stderr: '', rawOutputPath: path.join(workDir, 'does-not-exist.txt') } } }],
+    })
+    expect(m2.isError).toBe(true)
+
+    // Denied shell command with .nothrow() includes whole: true and string coercion
+    const denyId = crypto.randomUUID()
+    const d1: any = await req('/eval', 'POST', {
+      loopId: 'native-spill',
+      execId: denyId,
+      code: "const o = await $`touch denied`.nothrow(); ({ whole: o.whole, str: String(o) });",
+      timeoutMs: 15_000,
+      cwd: workDir,
+      toolNames: ['Bash'],
+    })
+    const d2: any = await req('/resume', 'POST', {
+      execId: denyId,
+      results: [{ id: d1.calls[0].id, value: { deny: 'blocked by rule' } }],
+    })
+    expect(d2.isError).toBe(false)
+    expect(d2.output).toContain('whole: true')
+    expect(d2.output).toContain('[error] blocked by rule')
   })
 
   test('an abort ends a waiting script at once and one stuck in synchronous code resets only its loop', async () => {

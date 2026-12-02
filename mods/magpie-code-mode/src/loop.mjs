@@ -2,16 +2,29 @@
 // worker.mjs owns the socket and can terminate this thread, so a script that
 // never yields (a synchronous loop after an await) costs only this loop's
 // variables, never the other loops or the worker.
-import { parentPort } from 'node:worker_threads'
+import { parentPort, workerData } from 'node:worker_threads'
 import * as vm from 'node:vm'
+import * as fs from 'node:fs'
 import * as path from 'node:path'
+import * as crypto from 'node:crypto'
 import { inspect } from 'node:util'
 import * as acorn from 'acorn'
 import { exit1IsNormal, posixQuote, wrapCommand } from './shell.mjs'
 
 const OUTPUT_CHAR_CAP = 30_000
+const UNCUT_MAX_BYTES = 64 * 1024 * 1024
+const SPILL_MAX_BYTES = 64 * 1024 * 1024
+const PREVIEW_DEFAULT_CHARS = 200
+const MAX_INSPECT_DEPTH = 10
+const MAX_INSPECT_ARRAY_LENGTH = 1000
 const CONSOLE_RING_MAX = 1000
 const SLICE_WAIT_MS = 10_000
+
+const UNCUT_DIR = typeof workerData?.uncutDir === 'string' && workerData.uncutDir !== ''
+  ? workerData.uncutDir
+  : path.join('/tmp', `magpie-cm-uncut-${process.pid}`)
+
+const RESERVED_RESULT_KEYS = new Set(['stdout', 'stderr', 'error', 'result'])
 
 const BUILTIN_TOOL_NAMES = new Set([
   'Bash',
@@ -27,29 +40,247 @@ const BUILTIN_TOOL_NAMES = new Set([
   'Skill',
 ])
 
-function truncateMiddle(text, cap = OUTPUT_CHAR_CAP) {
-  if (typeof text !== 'string' || text.length <= cap) return text
-  const half = Math.floor((cap - 80) / 2)
-  const dropped = text.length - half * 2
-  return `${text.slice(0, half)}\n… [${dropped.toLocaleString('en-US')} chars omitted] …\n${text.slice(-half)}`
+function headBudget(n) {
+  return Math.floor(n * 0.6)
 }
 
-function formatValue(val) {
-  if (typeof val === 'string') return truncateMiddle(val)
+function sliceHead(text, n) {
+  if (n <= 0) return ''
+  if (text.length <= n) return text
+  const s = text.slice(0, n)
+  const last = s.charCodeAt(n - 1)
+  return last >= 0xD800 && last <= 0xDBFF ? s.slice(0, -1) : s
+}
+
+function sliceTail(text, n) {
+  if (n <= 0) return ''
+  if (text.length <= n) return text
+  const s = text.slice(-n)
+  const first = s.charCodeAt(0)
+  return first >= 0xDC00 && first <= 0xDFFF ? s.slice(1) : s
+}
+
+function trimIncompleteUtf8Tail(buf) {
+  if (buf.length === 0) return buf
+  let i = buf.length - 1
+  const floor = Math.max(0, buf.length - 4)
+  while (i > floor && (buf[i] & 0xC0) === 0x80) i--
+  const lead = buf[i]
+  let expected = 1
+  if ((lead & 0x80) === 0) expected = 1
+  else if ((lead & 0xE0) === 0xC0) expected = 2
+  else if ((lead & 0xF0) === 0xE0) expected = 3
+  else if ((lead & 0xF8) === 0xF0) expected = 4
+  else return buf
+  return buf.length - i < expected ? buf.subarray(0, i) : buf
+}
+
+function formatByteSize(bytes) {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MiB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, '')} KiB`
+  return `${bytes} B`
+}
+
+function elideMiddle(text, max = OUTPUT_CHAR_CAP, innerToken = undefined) {
+  if (typeof text !== 'string' || text.length <= max) return text
+  const hb = headBudget(max)
+  let head = sliceHead(text, hb)
+  let tail = sliceTail(text, max - hb)
+  const joinTail = text[text.length - tail.length - 1] === '\n' ? '\n' : ' '
+  let elided = text.length - head.length - tail.length
+  if (innerToken !== undefined) {
+    const markerRe = new RegExp(` \\.\\.\\. \\[(\\d+) chars elided ${innerToken}\\] \\.\\.\\. `, 'g')
+    const middle = text.slice(head.length, text.length - tail.length)
+    for (const m of middle.matchAll(markerRe)) {
+      elided += Number(m[1]) - m[0].length
+    }
+    const cleanToken = ` ${innerToken}`
+    head = head.replaceAll(cleanToken, '')
+    tail = tail.replaceAll(cleanToken, '')
+  }
+  return `${head}\n... [${elided} chars elided] ...${joinTail}${tail}`
+}
+
+function elideField(key, text, max = OUTPUT_CHAR_CAP) {
+  if (typeof text !== 'string' || text.length <= max) return text
+  const hb = headBudget(max)
+  return `${sliceHead(text, hb)}\n... [${key}: ${max} of ${text.length} chars shown. If a variable holds the whole value, slice or search it there instead of getting it again] ...\n${sliceTail(text, max - hb)}`
+}
+
+function extractShellText(val) {
+  if (val === null || typeof val !== 'object') return undefined
+  try {
+    const ownVal = (k) => {
+      const d = Object.getOwnPropertyDescriptor(val, k)
+      return d !== undefined && 'value' in d ? d.value : undefined
+    }
+    const text = ownVal('output')
+    const exitCode = ownVal('exitCode')
+    return typeof text === 'string' && typeof ownVal('stdout') === 'string' && (typeof exitCode === 'number' || exitCode === null)
+      ? text
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function extractStringRecord(val, vmObjectProto) {
+  try {
+    if (!isPlainObject(val, vmObjectProto)) return undefined
+    const entries = []
+    for (const [k, v] of Object.entries(val)) {
+      const text = typeof v === 'string' ? v : extractShellText(v)
+      if (text === undefined || RESERVED_RESULT_KEYS.has(k)) return undefined
+      entries.push([k, text])
+    }
+    return entries.length === 0 ? undefined : entries
+  } catch {
+    return undefined
+  }
+}
+
+function elideInline(str, state) {
+  if (state.longTexts !== undefined) {
+    if (str.length > state.max) {
+      return `[see long text ${state.longTexts.push(str)} below]`
+    }
+    return str
+  }
+  if (str.length <= state.max) return str
+  const hb = headBudget(state.max)
+  const head = sliceHead(str, hb)
+  const tail = sliceTail(str, state.max - hb)
+  return `${head} ... [${str.length - head.length - tail.length} chars elided ${state.token}] ... ${tail}`
+}
+
+function cloneForInspect(val, depth, seen, state, vmObjectProto) {
+  if (typeof val === 'string') return state === undefined ? val : elideInline(val, state)
+  if (val === null || typeof val !== 'object') return val
+  const shellText = extractShellText(val)
+  if (shellText !== undefined) return state === undefined ? shellText : elideInline(shellText, state)
+  const prev = seen.get(val)
+  if (prev !== undefined && prev.depth >= depth) return prev.copy
+  const isArr = Array.isArray(val)
+  if (!isArr && !isPlainObject(val, vmObjectProto)) return val
+  if (Object.getOwnPropertySymbols(val).length > 0) return val
+  if (depth < 0) {
+    return isArr ? (val.length > 0 ? [undefined] : []) : (Object.keys(val).length > 0 ? { _: undefined } : {})
+  }
+  const copy = isArr ? new Array(val.length) : {}
+  seen.set(val, { depth, copy })
+  if (isArr) {
+    const limit = Math.min(val.length, MAX_INSPECT_ARRAY_LENGTH)
+    for (let i = 0; i < limit; i++) {
+      if (Object.prototype.hasOwnProperty.call(val, i)) {
+        copy[i] = cloneForInspect(val[i], depth - 1, seen, state, vmObjectProto)
+      }
+    }
+  } else {
+    for (const [k, v] of Object.entries(val)) {
+      copy[k] = cloneForInspect(v, depth - 1, seen, state, vmObjectProto)
+    }
+  }
+  return copy
+}
+
+function inspectValue(val, depth, state, vmObjectProto, maxStringLength) {
+  if (typeof val === 'string' && val.trim() !== '') return val
+  const shellText = extractShellText(val)
+  if (shellText !== undefined && shellText.trim() !== '') return shellText
+  const rec = extractStringRecord(val, vmObjectProto)
+  if (rec !== undefined) {
+    return rec.map(([k, v]) => `${k}:\n${v}`).join('\n\n')
+  }
+  const effectiveMaxStringLength = maxStringLength ?? (state === undefined || state.longTexts !== undefined ? Infinity : 2 * state.max)
+  try {
+    let target = val
+    try {
+      target = cloneForInspect(val, depth, new Map(), state, vmObjectProto)
+    } catch {
+      // Fall back to direct inspect if cloning throws on exotic proxies/getters.
+    }
+    return inspect(target, {
+      colors: false,
+      depth,
+      customInspect: false,
+      maxStringLength: effectiveMaxStringLength,
+      maxArrayLength: MAX_INSPECT_ARRAY_LENGTH,
+    })
+  } catch {
+    return '[non-serializable value]'
+  }
+}
+
+function formatResult(val, vmObjectProto, cap = OUTPUT_CHAR_CAP) {
+  const rec = extractStringRecord(val, vmObjectProto)
+  if (rec !== undefined) {
+    const shown = rec.map(([k, v]) => `${k}:\n${elideField(k, v, cap)}`).join('\n\n')
+    const anyCut = rec.some(([, v]) => v.length > cap)
+    return anyCut ? { shown, uncut: rec.map(([label, text]) => ({ label, text })) } : { shown }
+  }
+  if (val === undefined) return { shown: 'undefined' }
+  if (val === null || typeof val === 'number' || typeof val === 'boolean') return { shown: String(val) }
+  const state = { max: cap, token: crypto.randomUUID().replaceAll('-', '') }
+  const raw = inspectValue(val, MAX_INSPECT_DEPTH, state, vmObjectProto)
+  const shown = elideMiddle(raw, cap, state.token)
+  if (raw.length <= cap) return { shown }
+  const longTexts = []
+  const isDirectText = raw === val || raw === extractShellText(val)
+  const summary = !isDirectText
+    ? inspectValue(val, MAX_INSPECT_DEPTH, { ...state, longTexts }, vmObjectProto, Infinity)
+    : raw
+  return {
+    shown,
+    uncut: [
+      { text: summary },
+      ...longTexts.map((text, i) => ({ label: `long text ${i + 1}`, text })),
+    ],
+  }
+}
+
+function formatLogArg(val, vmObjectProto, maxStringLength = Infinity) {
+  if (typeof val === 'string') return val
   if (val === undefined) return 'undefined'
   if (val === null || typeof val === 'number' || typeof val === 'boolean') return String(val)
+  return inspectValue(val, MAX_INSPECT_DEPTH, undefined, vmObjectProto, maxStringLength)
+}
+
+function saveUncutOutput(rawLog, rawError, formattedResult) {
+  const prefixParts = [
+    { label: 'log', text: rawLog },
+    { label: 'error', text: rawError ?? '' },
+  ].filter(p => p.text !== '')
+  const resultParts = formattedResult?.uncut ?? (rawError !== undefined || formattedResult === undefined ? [] : [{ text: formattedResult.shown }])
+  const allParts = [...prefixParts, ...resultParts]
+  const chunks = []
+  let totalBytes = 0
+  let truncatedAtBytes
+  for (let i = 0; i < allParts.length; i++) {
+    const { label, text } = allParts[i]
+    const sep = i === 0 ? '' : '\n\n'
+    const resHead = i > 0 && i === prefixParts.length ? 'result:\n' : ''
+    const lblHead = label === undefined ? '' : `${label}:\n`
+    const pieceBuf = Buffer.from(sep + resHead + lblHead + text, 'utf8')
+    if (totalBytes + pieceBuf.length > UNCUT_MAX_BYTES) {
+      const remaining = UNCUT_MAX_BYTES - totalBytes
+      if (remaining > 0) {
+        const sliced = trimIncompleteUtf8Tail(pieceBuf.subarray(0, remaining))
+        chunks.push(sliced)
+        totalBytes += sliced.length
+      }
+      truncatedAtBytes = totalBytes
+      break
+    }
+    chunks.push(pieceBuf)
+    totalBytes += pieceBuf.length
+  }
   try {
-    return truncateMiddle(
-      inspect(val, {
-        depth: 6,
-        maxArrayLength: 100,
-        maxStringLength: 10_000,
-        breakLength: 100,
-        colors: false,
-      }),
-    )
+    fs.mkdirSync(UNCUT_DIR, { recursive: true, mode: 0o700 })
+    const filepath = path.join(UNCUT_DIR, `uncut-${crypto.randomUUID().slice(0, 8)}.txt`)
+    fs.writeFileSync(filepath, Buffer.concat(chunks, totalBytes), { mode: 0o600 })
+    return `Part of this output was cut. ${truncatedAtBytes === undefined ? 'The uncut text is' : `The first ${formatByteSize(truncatedAtBytes)} of the uncut text are`} saved to: ${filepath}`
   } catch {
-    return truncateMiddle(String(val))
+    return undefined
   }
 }
 
@@ -179,19 +410,22 @@ export function transformScript(code) {
   ].join('\n')
 }
 
-function makeConsoleRing() {
+function makeConsoleRing(onLines, getVmObjectProto) {
   const lines = []
   let dropped = 0
   const push = (level, args) => {
-    const text = args.map(a => (typeof a === 'string' ? a : formatValue(a))).join(' ')
+    const proto = getVmObjectProto?.()
+    const text = args.map(a => (typeof a === 'string' ? a : formatLogArg(a, proto, OUTPUT_CHAR_CAP))).join(' ')
     const entry = level === 'log' ? text : `[${level}] ${text}`
-    for (const l of entry.split('\n')) {
+    const splitLines = entry.split('\n')
+    for (const l of splitLines) {
       if (lines.length >= CONSOLE_RING_MAX) {
         lines.shift()
         dropped += 1
       }
       lines.push(l)
     }
+    onLines?.(splitLines.length)
   }
   return {
     log: (...a) => push('log', a),
@@ -216,6 +450,16 @@ function stripExitCodeLine(text) {
   return text.replace(/(?:^|\n)Exit code\s+-?\d+\s*/i, '').trimStart()
 }
 
+function attachShellOutputProps(out, output, after) {
+  Object.defineProperties(out, {
+    _after: { value: after, enumerable: false },
+    toString: { value() { return output }, enumerable: false },
+    toJSON: { value() { return output }, enumerable: false },
+    [Symbol.toPrimitive]: { value() { return output }, enumerable: false },
+  })
+  return out
+}
+
 function makeShellError(out) {
   const err = new Error(
     out.error
@@ -232,10 +476,15 @@ function makeShellError(out) {
 }
 
 function createLoopContext() {
-  const consoleRing = makeConsoleRing()
   let activeExec = null
   let currentCwd = process.cwd()
   let knownToolNames = new Set()
+  let hasToolList = false
+  let vmObjectProto
+  const consoleRing = makeConsoleRing(
+    (count) => { if (activeExec) activeExec.consoleLines += count },
+    () => vmObjectProto,
+  )
 
   const requestHost = (kind, payload) => {
     const exec = activeExec
@@ -348,17 +597,19 @@ function createLoopContext() {
 
         const res = await requestHost('tool', { tool: 'Bash', input })
         if (res.deny) {
-          const out = {
+          const output = `[error] ${res.deny}`
+          const out = attachShellOutputProps({
             stdout: '',
             stderr: res.deny,
             exitCode: 1,
-            output: `[error] ${res.deny}`,
+            output,
             truncated: false,
+            whole: true,
             error: res.deny,
             text: () => '',
             lines: () => [''],
             json: () => { throw new Error(res.deny) },
-          }
+          }, output, output)
           if (cfg.throws) throw makeShellError(out)
           return out
         }
@@ -387,15 +638,39 @@ function createLoopContext() {
           }
         }
 
-        const merged = stderr ? (stdout ? `${stdout}\n${stderr}` : stderr) : stdout
+        const spillPath = typeof r.persistedOutputPath === 'string' && r.persistedOutputPath !== ''
+          ? r.persistedOutputPath
+          : (typeof r.rawOutputPath === 'string' && r.rawOutputPath !== '' ? r.rawOutputPath : undefined)
+        const persistedBytes = typeof r.persistedOutputSize === 'number'
+          ? r.persistedOutputSize
+          : (spillPath && fs.existsSync(spillPath) ? fs.statSync(spillPath).size : undefined)
+        const truncated = Boolean(spillPath) || r.stdoutTruncated === true
+        const isEmpty = !stdout && !stderr && !error
+        const exitTag = r.backgroundTaskId
+          ? ''
+          : note !== undefined
+            ? `[exit 1] ${note}`
+            : (exitCode !== 0 || isEmpty)
+              ? `[exit ${exitCode}]`
+              : ''
+        const after = [
+          stderr && `[stderr]\n${stderr}`,
+          error && `[error] ${error}`,
+          exitTag,
+        ].filter(Boolean).join('\n')
+        const cutNote = spillPath && truncated
+          ? `... [output cut at ${stdout.length} chars; the whole of it is in ${spillPath}]`
+          : ''
+        const output = [stdout, cutNote, after].filter(Boolean).join('\n')
         const out = {
           stdout,
           stderr,
           exitCode,
-          output: merged,
-          truncated: Boolean(r.rawOutputPath),
-          whole: !r.rawOutputPath,
-          ...(r.rawOutputPath ? { file: r.rawOutputPath } : {}),
+          output,
+          truncated,
+          whole: !truncated,
+          ...(spillPath ? { file: spillPath } : {}),
+          ...(persistedBytes !== undefined ? { bytes: persistedBytes } : {}),
           ...(r.backgroundTaskId ? { running: { taskId: r.backgroundTaskId, outputPath: r.backgroundOutputPath || '' } } : {}),
           ...(note ? { note } : {}),
           ...(error ? { error } : {}),
@@ -403,6 +678,7 @@ function createLoopContext() {
           lines() { return stdout.split('\n') },
           json() { return JSON.parse(stdout) },
         }
+        attachShellOutputProps(out, output, after)
 
         if (exitCode !== 0 && !note && cfg.throws) {
           throw makeShellError(out)
@@ -410,6 +686,29 @@ function createLoopContext() {
         return out
       })()
       return startedPromise
+    }
+
+    const readFullShellStdout = (o) => {
+      if (o.file && o.truncated) {
+        const stat = fs.statSync(o.file)
+        const toRead = Math.min(stat.size, SPILL_MAX_BYTES)
+        const buf = Buffer.allocUnsafe(toRead)
+        const fd = fs.openSync(o.file, 'r')
+        let offset = 0
+        try {
+          while (offset < toRead) {
+            const n = fs.readSync(fd, buf, offset, toRead - offset, offset)
+            if (n === 0) break
+            offset += n
+          }
+        } finally {
+          fs.closeSync(fd)
+        }
+        const raw = buf.subarray(0, offset)
+        const slice = offset < stat.size ? trimIncompleteUtf8Tail(raw) : raw
+        return slice.toString('utf8')
+      }
+      return o.stdout
     }
 
     // Queue start on next microtask so synchronous method chaining (.nothrow().cwd(...)) applies first.
@@ -431,9 +730,9 @@ function createLoopContext() {
       timeout(ms) { cfg.timeoutMs = Number(ms); return shellPromise },
       cwd(dir) { cfg.cwd = String(dir); return shellPromise },
       env(vars) { cfg.env = { ...(cfg.env || {}), ...vars }; return shellPromise },
-      text() { return start().then(o => o.stdout) },
-      lines() { return start().then(o => o.stdout.split('\n')) },
-      json() { return start().then(o => JSON.parse(o.stdout)) },
+      text() { return start().then(readFullShellStdout) },
+      lines() { return start().then(o => readFullShellStdout(o).split('\n')) },
+      json() { return start().then(o => JSON.parse(readFullShellStdout(o))) },
     }
     return shellPromise
   }
@@ -569,23 +868,40 @@ function createLoopContext() {
     return Buffer.byteLength(content, 'utf8')
   }
 
-  function preview(value, n = 200) {
-    const cap = Math.max(20, Number(n) || 200)
-    if (value && typeof value === 'object' && typeof value.stdout === 'string' && 'exitCode' in value) {
-      const prefix = value.file ? `[saved to ${value.file}, ${value.stdout.length} chars shown]\n` : ''
-      const body = value.stdout
-      if (body.length <= cap) return `${prefix}${body}`
-      return `${prefix}${body.slice(0, cap)}… [+${body.length - cap} chars]`
+  function preview(value, n) {
+    const rawLimit = n === undefined ? PREVIEW_DEFAULT_CHARS : Number(n)
+    const limit = Number.isNaN(rawLimit) || rawLimit < 0 ? PREVIEW_DEFAULT_CHARS : Math.floor(rawLimit)
+    if (value && typeof value === 'object' && typeof value.stdout === 'string' && 'exitCode' in value && typeof value.file === 'string') {
+      const sizeBytes = typeof value.bytes === 'number'
+        ? value.bytes
+        : (fs.existsSync(value.file) ? fs.statSync(value.file).size : Buffer.byteLength(value.stdout, 'utf8'))
+      const header = `Output too large (${formatByteSize(sizeBytes)}). Full output saved to: ${value.file}`
+      let head = value.stdout.trimEnd()
+      const leading = head.length - head.trimStart().length
+      const lastLeadingBreak = head.slice(0, leading).lastIndexOf('\n')
+      if (lastLeadingBreak >= 0) head = head.slice(lastLeadingBreak + 1)
+      let cut = false
+      if (head.length > limit) {
+        const win = sliceHead(head, limit)
+        const lastBreak = win.lastIndexOf('\n')
+        head = lastBreak > limit * 0.5 ? win.slice(0, lastBreak) : win
+        cut = true
+      }
+      const after = typeof value._after === 'string' ? value._after : ''
+      return header + '\n\n' + head + (cut || value.truncated ? '\n...' : '') + (after ? '\n' + after : '')
     }
-    const str = typeof value === 'string' ? value : formatValue(value)
-    if (str.length <= cap) return str
-    return `${str.slice(0, cap)}… [+${str.length - cap} chars]`
+    if (value === undefined || value === null) return ''
+    const shellText = extractShellText(value)
+    const text = shellText !== undefined ? shellText : (typeof value === 'string' ? value : formatLogArg(value, vmObjectProto))
+    if (text.length <= limit) return text
+    const head = sliceHead(text, limit)
+    return `${head}…[+${text.length - head.length} chars]`
   }
 
   function log(...args) {
     if (!activeExec) return
-    const line = args.map(a => (typeof a === 'string' ? a : formatValue(a))).join(' ')
-    activeExec.logs.push(truncateMiddle(line))
+    const line = args.map(a => (typeof a === 'string' ? a : formatLogArg(a, vmObjectProto))).join(' ')
+    activeExec.logs.push(line)
   }
 
   // A sleep waits in this thread: the host is asked only for tool calls. A
@@ -649,20 +965,28 @@ function createLoopContext() {
     clearInterval(id)
   }
 
-  // Proxy `tools.<name>(input)` so any tool name works dynamically.
+  const activeToolSet = () => (hasToolList ? knownToolNames : BUILTIN_TOOL_NAMES)
+  const listTools = () => [...activeToolSet()]
+
+  // Proxy `tools.<name>(input)` with native `tools.list()` reflecting available session tools.
   const toolsProxy = new Proxy(Object.create(null), {
     get(_target, prop) {
+      if (prop === 'list') return listTools
       if (typeof prop !== 'string') return undefined
       return (input = {}) => invokeTool(prop, input)
     },
     has(_target, prop) {
-      return typeof prop === 'string' && (BUILTIN_TOOL_NAMES.has(prop) || knownToolNames.has(prop))
+      if (prop === 'list') return true
+      return typeof prop === 'string' && activeToolSet().has(prop)
     },
     ownKeys() {
-      return [...new Set([...BUILTIN_TOOL_NAMES, ...knownToolNames])]
+      return listTools()
     },
     getOwnPropertyDescriptor(_target, prop) {
-      if (typeof prop === 'string') {
+      if (prop === 'list') {
+        return { configurable: true, enumerable: false, value: listTools }
+      }
+      if (typeof prop === 'string' && activeToolSet().has(prop)) {
         return { configurable: true, enumerable: true, value: (input = {}) => invokeTool(prop, input) }
       }
       return undefined
@@ -694,27 +1018,41 @@ function createLoopContext() {
     structuredClone,
   }
 
+  const installedToolGlobals = new Map()
   for (const name of BUILTIN_TOOL_NAMES) {
-    sandbox[name] = (input = {}) => invokeTool(name, input)
+    const fn = (input = {}) => invokeTool(name, input)
+    sandbox[name] = fn
+    installedToolGlobals.set(name, fn)
   }
 
   const context = vm.createContext(sandbox)
   vm.runInContext('globalThis.self = globalThis;', context)
-  const vmObjectProto = vm.runInContext('Object.prototype', context)
+  vmObjectProto = vm.runInContext('Object.prototype', context)
 
   const builtinGlobalKeys = new Set(Object.getOwnPropertyNames(vm.runInContext('globalThis', context)))
 
   const syncToolGlobals = (toolNames) => {
-    if (!Array.isArray(toolNames)) return
-    knownToolNames = new Set(toolNames)
-    for (const name of toolNames) {
+    if (!Array.isArray(toolNames) || toolNames.length === 0) return
+    hasToolList = true
+    knownToolNames = new Set(toolNames.filter(n => typeof n === 'string'))
+    for (const [name, fn] of [...installedToolGlobals]) {
+      if (!knownToolNames.has(name)) {
+        if (sandbox[name] === fn) {
+          delete sandbox[name]
+          builtinGlobalKeys.delete(name)
+        }
+        installedToolGlobals.delete(name)
+      }
+    }
+    for (const name of knownToolNames) {
       if (
-        typeof name === 'string' &&
         /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) &&
         !builtinGlobalKeys.has(name) &&
         !(name in sandbox)
       ) {
-        sandbox[name] = (input = {}) => invokeTool(name, input)
+        const fn = (input = {}) => invokeTool(name, input)
+        sandbox[name] = fn
+        installedToolGlobals.set(name, fn)
         builtinGlobalKeys.add(name)
       }
     }
@@ -745,15 +1083,33 @@ function errorText(err) {
 }
 
 function formatExecOutput(exec) {
+  const hasLogs = exec.logs.length > 0
+  const rawLog = exec.logs.join('\n')
+  const consoleNote = !hasLogs && exec.consoleLines > 0
+    ? `[console.log wrote ${exec.consoleLines} ${exec.consoleLines === 1 ? 'line' : 'lines'} to the console ring, not to this output — use self.log(...) for output you want to see, or read the ring with console.tail()]`
+    : undefined
+  const formattedResult = exec.error === undefined && exec.result !== undefined
+    ? formatResult(exec.result, loop.vmObjectProto)
+    : undefined
+
+  const anyCut = rawLog.length > OUTPUT_CHAR_CAP
+    || (exec.error !== undefined && exec.error.length > OUTPUT_CHAR_CAP)
+    || formattedResult?.uncut !== undefined
+  const uncutNote = anyCut ? saveUncutOutput(rawLog, exec.error, formattedResult) : undefined
+
   const parts = [...exec.notices, `<repl-output eval="${exec.evalNum}">`]
-  if (exec.logs.length > 0) {
-    parts.push(`<log>\n${truncateMiddle(exec.logs.join('\n'))}\n</log>`)
+  const logLines = []
+  if (uncutNote !== undefined) logLines.push(uncutNote)
+  if (hasLogs) logLines.push(elideMiddle(rawLog))
+  else if (consoleNote !== undefined) logLines.push(consoleNote)
+  if (logLines.length > 0) {
+    parts.push(`<log>\n${logLines.join('\n')}\n</log>`)
   }
   if (exec.error !== undefined) {
-    parts.push(`<error>\n${truncateMiddle(exec.error)}\n</error>`)
-  } else if (exec.result !== undefined) {
-    parts.push(`<result>\n${formatValue(exec.result)}\n</result>`)
-  } else if (exec.logs.length === 0) {
+    parts.push(`<error>\n${elideMiddle(exec.error)}\n</error>`)
+  } else if (formattedResult !== undefined) {
+    parts.push(`<result>\n${formattedResult.shown}\n</result>`)
+  } else if (logLines.length === 0) {
     parts.push('<result>undefined</result>')
   }
   parts.push('</repl-output>')
@@ -922,6 +1278,7 @@ async function handleEval(msg) {
     pendingCalls: [],
     resolvers: new Map(),
     logs: [],
+    consoleLines: 0,
     timerIds: new Set(),
     rejections: new Map(),
     notices: [...lateRejections.values()].map(({ reason, afterEval }) =>

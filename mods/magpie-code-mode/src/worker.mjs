@@ -5,10 +5,12 @@
 // not yield to an abort, and it handles SIGTERM.
 import { Worker } from 'node:worker_threads'
 import * as fs from 'node:fs'
+import * as path from 'node:path'
 
 process.stdout.write(`PID ${process.pid}\n`)
 
-const [sockPath, authToken] = process.argv.slice(2)
+const [sockPath, authToken, uncutDirArg] = process.argv.slice(2)
+const uncutDir = uncutDirArg || path.join(path.dirname(sockPath || '/tmp/x'), `magpie-cm-uncut-${process.pid}`)
 if (!sockPath || !authToken) {
   console.error('usage: bun worker.mjs <socketPath> <authToken>')
   process.exit(2)
@@ -48,7 +50,7 @@ function doneStep(execId, evalNum, error) {
 }
 
 function startLoop(loopId) {
-  const thread = new Worker(loopModule)
+  const thread = new Worker(loopModule, { workerData: { uncutDir } })
   const loop = { thread, replies: new Map(), inflight: new Map(), crash: undefined }
   thread.on('error', (err) => {
     loop.crash = err instanceof Error ? (err.stack || err.message) : String(err)
