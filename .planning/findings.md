@@ -663,3 +663,9 @@ Probe hooks in the same session (/tmp/mt-e2e-qg8n), a second `claude-magpie` ses
 - **heads-up 展开的卡片**：审查认为“展开后永不过期、期间不再自动检查”是 bug。Claude Code 自带的 You should know 插件就是这样（`x.kind==="explained"` 时一直保留，`H!==null` 时跳过检查，只在 session.end 清除）。用户 12-01 决定保持一致，不加过期规则；测试 “an expanded card stays until the session ends” 固定这个行为。
 - **heads-up 的 “none”**：带破折号、省略号、markdown 强调或括号的 “none” 原来会画成一张卡片，`NONE_RE` 改为允许这些写法，`**None** of the tests…` 这类仍是提醒。
 - **insight-box**：回复在代码块里展示 ★ 思路格式时会从代码块中间切开；现在按 CommonMark 跟踪围栏代码块，代码块里的行不算方框的开头或结尾。一条回复只画第一个框（Plain 输出风格要求回复以一个思路块结尾）。
+
+## 2026-12-03 — magpie-code-mode：description 改成必填
+
+- **现象**：Code Mode 调用行的 `summary` 经常是代码第一行。`hooks/register.ts` 的 `ui.render` 钩子在调用带 `description` 时显示它，没带就用 `summarizeCodeForUi` 取第一行非注释代码（截到 80 个字符）。
+- **原因（实测）**：schema 里 `description` 原是可选参数，Code Mode 的系统提示也没要求填。用 `/tmp/cm_desc.py` 统计 `~/.claude/projects/**/*.jsonl` 最近 10 天的 4808 次 `mcp__magpie-code-mode__code` 调用，1027 次没填（21%）：`claude/claude-opus-5-5` 1140 次里 578 次没填（51%），`codex/gpt-6.2-astra` 1438 次里 366 次，`hakimi/gemini-4-neon` 1014 次里 9 次。
+- **决定（用户 12-03）**：`description` 放进 `required`，参数说明要求写 5 到 10 个词、说明脚本用途的短语。`summarizeCodeForUi` 留作模型仍然不填时的显示。实测 `claude-magpie -p --model claude/claude-opus-5-5` 修测试的任务 2 次调用都填了；tmux 交互会话里调用行显示 `summary: "Inspect words.txt size and contents"`。

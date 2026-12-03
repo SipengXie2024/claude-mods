@@ -94,14 +94,14 @@ export const CODE_TOOL_INPUT_SCHEMA = {
     },
     description: {
       type: 'string',
-      description: 'Optional short 5-10 word description of what this script does.',
+      description: 'Clear, concise description of what this script does in active voice, 5-10 words (e.g. "Check which tests fail after the edit"). Shown to the user as the label of this call.',
     },
     timeoutMs: {
       type: 'number',
       description: 'Optional timeout in milliseconds (default 120000, max 600000).',
     },
   },
-  required: ['code'],
+  required: ['code', 'description'],
   additionalProperties: false,
 } as const
 
