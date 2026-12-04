@@ -27,26 +27,10 @@ export interface TaskProfile {
 }
 
 /**
- * What the follow-up (fault) signal saw and did on a new prompt. Numbers and
- * effort levels only: it is journaled, so it must never carry text.
+ * What the follow-up (same-task) question saw on a new prompt. Numbers only:
+ * it is journaled, so it must never carry text.
  */
 export interface FollowUpRecord {
-  /** Jev's probability that the new message faults the previous turn; absent when unavailable */
-  p?: number;
-  threshold: number;
-  yes: boolean;
-  /** highest effort used on the previous prompt */
-  prevMax: Effort;
-  /** consecutive prompts judged as faulting the previous turn, this one included */
-  streak: number;
-  /** consecutive faults on a previous prompt that already ran at the top level (min(xhigh, bounds.max)) */
-  hiLosses: number;
-  /** effort the task was raised to; absent when nothing was raised */
-  raisedTo?: Effort;
-  /** an advisor note was requested */
-  advisor: boolean;
-  /** recorded but not acted on (JEV_OPUS_DISSATISFACTION=shadow or the dissat ablation) */
-  shadow: boolean;
   /** Jev's probability that the message carries on the previous turn's task; absent when unavailable */
   continues?: number;
   error?: string;

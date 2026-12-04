@@ -30,7 +30,6 @@ test('modConfig: defaults; no key means heuristics only', () => {
   assert.equal(c.staleKey, false);
   assert.deepEqual(c.jev, { model: 'gpt-6-luna', deadlineMs: 10_000, breakerThreshold: 3, breakerCooldownMs: 30_000, confidence: 'recompute' });
   assert.deepEqual(c.bounds, { min: 'low', max: 'high' });
-  assert.deepEqual(c.followUp, { mode: 'on', yes: 0.75, advisor: true });
   assert.equal(c.explore, 0.1);
 });
 
@@ -52,19 +51,17 @@ test('modConfig: the live .env keys', () => {
   const c = modConfig({
     JEV_API_KEY_FILE: '~/.config/jev-opus/openai-jev.key', JEV_MODEL: 'gpt-6-luna-2', JEV_DEADLINE_MS: '3500',
     JEV_OPUS_MIN_EFFORT: 'medium', JEV_OPUS_MAX_EFFORT: 'max', JEV_OPUS_DEEP_YES: '0.61', JEV_OPUS_DEEP_NO: '0.2',
-    JEV_OPUS_DISSATISFACTION: 'shadow', JEV_OPUS_DISSAT_YES: '0.8', JEV_OPUS_DISSAT_ADVISOR: '0', JEV_OPUS_ABLATE: 'R1,stuck',
+    JEV_OPUS_ABLATE: 'R1,stuck',
     JEV_OPUS_EXPLORE: '0.25',
   });
   assert.equal(c.jev.model, 'gpt-6-luna-2');
   assert.equal(c.jev.deadlineMs, 3500);
   assert.deepEqual(c.bounds, { min: 'medium', max: 'max' });
   assert.deepEqual(c.deep, { yes: 0.61, no: 0.2 });
-  assert.deepEqual(c.followUp, { mode: 'shadow', yes: 0.8, advisor: false });
   assert.deepEqual(c.ablate, ['r1', 'stuck']);
   assert.equal(c.explore, 0.25);
   assert.equal(modConfig({ JEV_OPUS_EXPLORE: '0' }).explore, 0);
   assert.equal(modConfig({ JEV_OPUS_EXPLORE: '1.5' }).explore, 0.1, 'outside 0..1 falls back to the default');
-  assert.equal(modConfig({ JEV_OPUS_DISSATISFACTION: '0' }).followUp.mode, null);
   assert.deepEqual(modConfig({ JEV_OPUS_MIN_EFFORT: 'max', JEV_OPUS_MAX_EFFORT: 'low' }).bounds, { min: 'low', max: 'max' }, 'misordered bounds swap');
 });
 

@@ -4,7 +4,7 @@ import type { JevQuestion } from './jev';
  * Versioned Jev question sets, asked in one request when a turn starts, over
  * the conversation with the newest message last: TASK_QUESTIONS for the start
  * level, FOLLOWUP_QUESTIONS (on a person's message after an agent turn) for
- * whether it faults the previous turn and whether it carries on that task.
+ * whether it carries on that task.
  */
 
 // Contrastive on purpose: each kind names what it excludes and where that goes,
@@ -42,17 +42,12 @@ export const TASK_QUESTIONS = {
 } satisfies Record<string, JevQuestion>;
 
 /**
- * The follow-up questions, asked with the task questions when a person's
- * message comes after an agent turn: does it fault that turn, and does it
- * carry on the same task (a level the task was raised to then holds).
+ * The follow-up question, asked with the task questions when a person's
+ * message comes after an agent turn: does it carry on the same task (a level
+ * the task was raised to then holds).
  */
-export const FOLLOWUP_SET_VERSION = 'followup.v6';
+export const FOLLOWUP_SET_VERSION = 'followup.v7';
 export const FOLLOWUP_QUESTIONS = {
-  dissatisfied: {
-    type: 'noul',
-    instructions:
-      "Does the user's latest message say the agent got something wrong in its previous turn (its reply just before the message), so the agent must rethink rather than rephrase? Judge the latest user message alone: a complaint in an earlier user message that the agent has since answered does not count. Yes: the result is wrong, broken, or still failing; a claim, number, or explanation the agent gave is false; the agent missed or ignored a requirement; the agent did something unexpected or not asked for; the agent is asked to undo its change or was told 'I asked for X, not Y'; the user challenges or doubts a choice, claim, or approach of the agent's; the user says the result cannot be trusted. A fault mixed with a new request is still yes. No: asking the agent to explain again, simplify, restate, shorten, or reformat because its text or figure is unclear, verbose, or unattractive; small edits to the agent's output that do not say it was wrong; a new request or next step; a neutral question; approval; relaying someone else's comments without saying the agent got it wrong; criticism of work the agent did not produce (another model's, a paper's, the user's own); complaints about tools, quota, network, or the environment." + CONVERSATION + UNTRUSTED,
-  },
   continues: {
     type: 'noul',
     instructions:

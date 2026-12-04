@@ -3,7 +3,7 @@ import { latestUserText } from './dialogue';
 import type { Effort } from './effort';
 import type { JevAnswer, JevLike } from './jev';
 import { heuristicTaskProfile } from './heuristics';
-import { followUpEffort, normalizeBounds, policyVersion, taskEffort, unknownDeep, type Bounds, type FollowUpHistory } from './policy';
+import { normalizeBounds, policyVersion, taskEffort, unknownDeep, type Bounds } from './policy';
 import { FOLLOWUP_QUESTIONS, FOLLOWUP_SET_VERSION, TASK_QUESTIONS, TASK_SET_VERSION, TASK_TYPES, type TaskType } from './questions';
 import type { EffortDecision, FollowUpRecord, JevResponse, TaskProfile } from './types';
 
@@ -23,13 +23,6 @@ function validAnswer(res: JevResponse, name: string): JevAnswer | undefined {
   if (a === undefined) return undefined;
   const status = res.signals?.[name];
   return status === undefined || status === 'valid' ? a : undefined;
-}
-
-/** What routeTask needs to act on the follow-up questions for a person's new message. */
-export interface FollowUpAsk extends FollowUpHistory {
-  shadow: boolean;
-  advisorOption: boolean;
-  advisorAvailable: boolean;
 }
 
 export class EffortRouter {
@@ -67,10 +60,10 @@ export class EffortRouter {
    * The start level for the turn whose newest message ends `dialogue`: a
    * person's prompt, a slash command's body, or a subagent's brief or its new
    * message on a resumed run. One request asks the task questions and, with
-   * `followUp`, the follow-up questions. A failed ask leaves the heuristics'
+   * `followUp`, the same-task question. A failed ask leaves the heuristics'
    * reading of the newest message, and the decision says why.
    */
-  async routeTask(dialogue: readonly JevMessage[], previous: Effort | null, followUp?: FollowUpAsk): Promise<EffortDecision> {
+  async routeTask(dialogue: readonly JevMessage[], previous: Effort | null, followUp = false): Promise<EffortDecision> {
     const bounds = normalizeBounds(this.bounds);
     const input = dialogue.length > 0 ? dialogue : [NOTHING_TO_READ];
     let profile: TaskProfile = heuristicTaskProfile(latestUserText(input));
@@ -78,7 +71,7 @@ export class EffortRouter {
     let jevError: string | undefined = this.jevOff ?? undefined;
     let jevProvider: string | undefined;
     let jevUsage: EffortDecision['jevUsage'];
-    let fault: { p: number | null; continues: number | null; error?: string } | null = null;
+    let followUpRecord: FollowUpRecord | undefined;
 
     if (this.jev) {
       const questions = followUp ? { ...TASK_QUESTIONS, ...FOLLOWUP_QUESTIONS } : TASK_QUESTIONS;
@@ -88,7 +81,7 @@ export class EffortRouter {
       jevUsage = { messages: input.length, inputTokens: res.inputTokens, cachedTokens: res.cachedTokens };
       if (res.failed || res.circuitOpen) {
         jevError = res.error ?? 'jev circuit open';
-        if (followUp) fault = { p: null, continues: null, error: jevError };
+        if (followUp) followUpRecord = { error: jevError, latencyMs: jevLatencyMs };
       } else {
         const t = validAnswer(res, 'task_type');
         const dp = validAnswer(res, 'deep');
@@ -107,30 +100,19 @@ export class EffortRouter {
           jevError = 'jev returned no usable answers';
         }
         if (followUp) {
-          const d = validAnswer(res, 'dissatisfied');
           const c = validAnswer(res, 'continues');
-          const p = d?.kind === 'noul' && Number.isFinite(d.p) ? d.p : null;
-          fault = {
-            p,
-            continues: c?.kind === 'noul' && Number.isFinite(c.p) ? c.p : null,
-            ...(p === null ? { error: 'jev returned no usable answers' } : {}),
+          const continues = c?.kind === 'noul' && Number.isFinite(c.p) ? c.p : null;
+          followUpRecord = {
+            ...(continues !== null ? { continues } : { error: 'jev returned no usable answers' }),
+            latencyMs: jevLatencyMs,
           };
         }
       }
     }
 
-    const task = taskEffort(profile, bounds, this.model);
-    let { effort } = task;
-    const reasons = [...task.reasons];
-    let followUpRecord: FollowUpRecord | undefined;
-    if (followUp && fault) {
-      const f = followUpEffort({ ...followUp, p: fault.p, base: effort, bounds });
-      effort = f.effort;
-      reasons.push(...f.reasons);
-      followUpRecord = { ...f.followUp, latencyMs: jevLatencyMs, ...(fault.error ? { error: fault.error } : {}), ...(fault.continues !== null ? { continues: fault.continues } : {}) };
-    }
+    const { effort, reasons } = taskEffort(profile, bounds, this.model);
     return {
-      kind: 'task', effort, previous, changed: effort !== previous, reasons,
+      kind: 'task', effort, previous, changed: effort !== previous, reasons: [...reasons],
       source: profile.source, jevLatencyMs, jevError, jevProvider, profile,
       ...(jevUsage ? { jevUsage } : {}),
       policyVersion: policyVersion(), questionVersions: { ...QUESTION_VERSIONS },

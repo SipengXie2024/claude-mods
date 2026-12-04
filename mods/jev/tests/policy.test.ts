@@ -1,7 +1,7 @@
 import assert, { test } from './assert';
 import {
-  ABLATABLE, DISSAT_DEFAULT, exploreStart, followUpEffort, getAblations, getDeepThresholds, getDissatThreshold, policyVersion, setAblations, isDeep,
-  modelScale, normalizeBounds, setDeepThresholds, setDissatThreshold, taskEffort, TYPE_PREFS, typePrefs, typeTrusted, type Bounds, type FollowUpInput,
+  ABLATABLE, exploreStart, getAblations, getDeepThresholds, policyVersion, setAblations, isDeep,
+  modelScale, normalizeBounds, setDeepThresholds, taskEffort, TYPE_PREFS, typePrefs, typeTrusted, type Bounds,
 } from '../src/policy';
 import { EFFORT_LEVELS, rank, type Effort } from '../src/effort';
 import type { TaskProfile } from '../src/types';
@@ -162,20 +162,16 @@ test('ablations switch off exactly one rule each and are recorded in the policy 
   const deepResearch = profile({ taskType: 'research', typeConfidence: 0.9, deep: 0.95 });
   try {
     setDeepThresholds({ yes: 0.88, no: 0.3 });
-    assert.deepEqual([...ABLATABLE], ['r1', 'dissat']);
-    assert.equal(policyVersion(), 'policy.v18');
+    assert.deepEqual([...ABLATABLE], ['r1']);
+    assert.equal(policyVersion(), 'policy.v19');
     assert.equal(taskEffort(deepResearch, ALL).effort, 'xhigh');
 
     setAblations(['r1']);
     assert.equal(taskEffort(deepResearch, ALL).effort, 'high');
-    // r2, r4 and stuck no longer exist: they are ignored like any unknown name
-    setAblations(['r2', 'r4', 'stuck']);
+    assert.equal(policyVersion(), 'policy.v19-ablate:r1');
+    setAblations(['bogus']);
     assert.deepEqual(getAblations(), []);
-    assert.equal(policyVersion(), 'policy.v18');
-
-    setAblations(['dissat', 'bogus', 'r1']);
-    assert.deepEqual(getAblations(), ['r1', 'dissat']);
-    assert.equal(policyVersion(), 'policy.v18-ablate:r1,dissat');
+    assert.equal(policyVersion(), 'policy.v19');
   } finally {
     setAblations([]);
     setDeepThresholds({ yes: 0.5, no: 0.3 });
@@ -197,148 +193,6 @@ test('decision 7: exploration moves the start one level up or down inside medium
   const moves = Array.from({ length: 100 }, (_, i) => exploreStart('high', ALL, 1, 0, (i + 0.5) / 100));
   assert.equal(moves.filter((m) => m === 'medium').length, 50);
   assert.equal(moves.filter((m) => m === 'xhigh').length, 50);
-});
-
-/* ---------- follow-up fault signal ---------- */
-
-/** A confident complaint after a medium prompt, advisor allowed and callable. */
-const fu = (over: Partial<FollowUpInput> = {}): FollowUpInput => ({
-  p: 0.99, base: 'medium', prevMax: 'medium', prevDissatisfied: false, prevStreak: 0, prevHiLosses: 0,
-  bounds: ALL, shadow: false, advisorOption: true, advisorAvailable: true, ...over,
-});
-
-function withDissat(fn: () => void): void {
-  setDissatThreshold(0.98);
-  try { fn(); } finally { setDissatThreshold(DISSAT_DEFAULT); setAblations([]); }
-}
-
-test('follow-up: the library default never fires; invalid thresholds fall back to it', () => {
-  assert.equal(getDissatThreshold(), DISSAT_DEFAULT);
-  const d = followUpEffort(fu({ p: 1 }));
-  assert.equal(d.effort, 'medium');
-  assert.equal(d.followUp.yes, false);
-  setDissatThreshold(1.5);
-  assert.equal(getDissatThreshold(), DISSAT_DEFAULT);
-  setDissatThreshold(Number.NaN);
-  assert.equal(getDissatThreshold(), DISSAT_DEFAULT);
-});
-
-test('follow-up: below the threshold or without an answer nothing is raised', () => {
-  withDissat(() => {
-    const low = followUpEffort(fu({ p: 0.9, prevDissatisfied: true, prevStreak: 2, prevHiLosses: 1 }));
-    assert.equal(low.effort, 'medium');
-    assert.deepEqual(low.followUp, { p: 0.9, threshold: 0.98, yes: false, prevMax: 'medium', streak: 0, hiLosses: 0, advisor: false, shadow: false });
-    assert.deepEqual(low.reasons, []);
-    const none = followUpEffort(fu({ p: null }));
-    assert.equal(none.effort, 'medium');
-    assert.equal(none.followUp.yes, false);
-    assert.ok(!('p' in none.followUp));
-  });
-});
-
-test('follow-up: a complaint starts one level above the previous prompt\'s highest effort', () => {
-  withDissat(() => {
-    const m = followUpEffort(fu());
-    assert.equal(m.effort, 'high');
-    assert.equal(m.followUp.raisedTo, 'high');
-    assert.equal(m.followUp.streak, 1);
-    assert.equal(m.followUp.hiLosses, 0);
-    assert.deepEqual(m.reasons, ['your last message says the agent got it wrong (0.99) → high (one above medium)']);
-    const h = followUpEffort(fu({ prevMax: 'high', prevDissatisfied: true, prevStreak: 1 }));
-    assert.equal(h.effort, 'xhigh');
-    assert.equal(h.followUp.streak, 2);
-    assert.equal(h.followUp.hiLosses, 0);
-    assert.equal(h.followUp.advisor, false);
-  });
-});
-
-test('follow-up: xhigh stays xhigh on the first complaint; the second reaches max and asks for the advisor', () => {
-  withDissat(() => {
-    const first = followUpEffort(fu({ prevMax: 'xhigh' }));
-    assert.equal(first.effort, 'xhigh');
-    assert.equal(first.followUp.hiLosses, 1);
-    assert.equal(first.followUp.advisor, false);
-    assert.deepEqual(first.reasons, ['your last message says the agent got it wrong (0.99) → stays xhigh: max only after xhigh fails twice']);
-    const second = followUpEffort(fu({ prevMax: 'xhigh', prevDissatisfied: true, prevStreak: 1, prevHiLosses: 1 }));
-    assert.equal(second.effort, 'max');
-    assert.equal(second.followUp.hiLosses, 2);
-    assert.equal(second.followUp.advisor, true);
-    assert.ok(second.reasons.includes('advisor nudge'));
-    // A complaint in between that was not a fault breaks the run: hiLosses restarts.
-    assert.equal(followUpEffort(fu({ prevMax: 'xhigh', prevDissatisfied: false, prevHiLosses: 1 })).followUp.hiLosses, 1);
-  });
-});
-
-test('follow-up: a complaint after max keeps max and asks for the advisor; without the advisor it only raises', () => {
-  withDissat(() => {
-    const m = followUpEffort(fu({ prevMax: 'max' }));
-    assert.equal(m.effort, 'max');
-    assert.equal(m.followUp.advisor, true);
-    for (const off of [{ advisorAvailable: false }, { advisorOption: false }]) {
-      const d = followUpEffort(fu({ prevMax: 'xhigh', prevDissatisfied: true, prevHiLosses: 1, ...off }));
-      assert.equal(d.effort, 'max');
-      assert.equal(d.followUp.advisor, false);
-      assert.ok(!d.reasons.includes('advisor nudge'));
-    }
-  });
-});
-
-test('follow-up: bounds.max high caps the raise; a second complaint at high asks for the advisor', () => {
-  withDissat(() => {
-    const first = followUpEffort(fu({ prevMax: 'high', bounds: UP_TO_HIGH }));
-    assert.equal(first.effort, 'high');
-    assert.equal(first.followUp.raisedTo, 'high');
-    assert.equal(first.followUp.hiLosses, 1);
-    assert.equal(first.followUp.advisor, false);
-    assert.ok(first.reasons.includes('bounded to high'), first.reasons.join('; '));
-    const second = followUpEffort(fu({ prevMax: 'high', bounds: UP_TO_HIGH, prevDissatisfied: true, prevStreak: 1, prevHiLosses: 1 }));
-    assert.equal(second.effort, 'high');
-    assert.equal(second.followUp.hiLosses, 2);
-    assert.equal(second.followUp.advisor, true);
-  });
-});
-
-test('follow-up: a task level above the raise is kept; bounds.min still applies', () => {
-  withDissat(() => {
-    const kept = followUpEffort(fu({ base: 'xhigh', prevMax: 'low' }));
-    assert.equal(kept.effort, 'xhigh');
-    assert.ok(!('raisedTo' in kept.followUp));
-    assert.equal(kept.followUp.yes, true);
-    const floored = followUpEffort(fu({ base: 'low', prevMax: 'low', bounds: { min: 'high', max: 'max' } }));
-    assert.equal(floored.effort, 'high');
-  });
-});
-
-test('follow-up property: a raise is at most one above the previous prompt, and max needs two top-level losses', () => {
-  withDissat(() => {
-    for (const prevMax of EFFORT_LEVELS) for (const base of EFFORT_LEVELS) for (const max of EFFORT_LEVELS)
-      for (const prevDissatisfied of [false, true]) for (const prevHiLosses of [0, 1, 2]) {
-        const bounds: Bounds = { min: 'low', max };
-        if (rank(base) > rank(max)) continue;
-        const d = followUpEffort(fu({ prevMax, base, bounds, prevDissatisfied, prevHiLosses, prevStreak: prevDissatisfied ? 1 : 0 }));
-        const where = `${prevMax}/${base}/${max}/${prevDissatisfied}/${prevHiLosses}`;
-        assert.ok(rank(d.effort) >= rank(base), where);
-        assert.ok(rank(d.effort) <= rank(max), where);
-        if (d.followUp.raisedTo) {
-          assert.ok(rank(d.effort) <= rank(prevMax) + 1, where);
-          if (d.effort === 'max') assert.ok(d.followUp.hiLosses >= 2 || prevMax === 'max', where);
-        }
-      }
-  });
-});
-
-test('follow-up: shadow mode and the dissat ablation record the signal but never act', () => {
-  withDissat(() => {
-    const shadow = followUpEffort(fu({ prevMax: 'max', shadow: true }));
-    assert.equal(shadow.effort, 'medium');
-    assert.deepEqual(shadow.followUp, { p: 0.99, threshold: 0.98, yes: true, prevMax: 'max', streak: 1, hiLosses: 1, advisor: false, shadow: true });
-    setAblations(['dissat']);
-    assert.equal(policyVersion(), 'policy.v18-ablate:dissat');
-    const ablated = followUpEffort(fu());
-    assert.equal(ablated.effort, 'medium');
-    assert.equal(ablated.followUp.shadow, true);
-    assert.equal(ablated.followUp.yes, true);
-  });
 });
 
 test('task: Mythos and Fable 5.2 follow their own table, code at medium, research at high, deep research at max', () => {

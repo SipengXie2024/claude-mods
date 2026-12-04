@@ -4,7 +4,7 @@
  * transcript into `$.session.messages({ as: 'api' })` form, read by
  * `jevDialogue` with the prompt appended (`withPrompt`), and put to Jev by
  * `EffortRouter.routeTask` exactly as the prompt.submit hook does (task
- * questions, plus the follow-up questions when an agent turn came before).
+ * questions, plus the same-task question when an agent turn came before).
  *
  *   bun mods/jev/eval/context-eval.ts verify     rebuilt views against real api dumps (no calls)
  *   bun mods/jev/eval/context-eval.ts estimate   requests to send and their token estimate (no calls)
@@ -13,11 +13,7 @@
  * Label sets (in the Jev config folder's eval/): batch 1 (items.jsonl +
  * labels.jsonl, the person's labels), recheck (the same prompts judged again
  * by the person with hindsight), batch 2 (the person's labels and the labels
- * Opus and Sonnet agreed on). The follow-up fault threshold has no person
- * labels; it is chosen on the older follow-up set of jev-effort-research
- * (labels_rethink.jsonl, three model families' majority), whose transcripts
- * are mostly gone: those prompts are replayed on the window that set stored
- * (from the previous prompt to the follow-up).
+ * Opus and Sonnet agreed on).
  *
  * Every Jev answer is cached in eval/context-cache.jsonl, keyed by the exact
  * Decisions request, so a rerun or a threshold sweep sends nothing new.
@@ -32,7 +28,7 @@ import { rank, type Effort } from '../src/effort'
 import { decisionsRequest, JevClient, type JevIo, type JevLike, type JevQuestion, type JevResult } from '../src/jev'
 import { getDeepThresholds, modelScale, policyVersion, setDeepThresholds, taskEffort, TYPE_PREFS, typeTrusted, type Bounds } from '../src/policy'
 import { FOLLOWUP_QUESTIONS, FOLLOWUP_SET_VERSION, TASK_QUESTIONS, TASK_SET_VERSION, TASK_TYPES, type TaskType } from '../src/questions'
-import { EffortRouter, type FollowUpAsk } from '../src/router'
+import { EffortRouter } from '../src/router'
 import type { TaskProfile } from '../src/types'
 import { MODEL_LABELERS } from './labelers'
 import * as fixtures from '../tests/api-messages'
@@ -41,10 +37,8 @@ const DIR = process.env.JEV_OPUS_CONFIG_DIR || join(homedir(), '.config', 'jev-o
 const OUT = join(DIR, 'eval')
 const KEPT = join(OUT, 'transcripts')
 const PROJECTS = join(homedir(), '.claude', 'projects')
-const RESEARCH = process.env.JEV_RESEARCH_EVAL || join(homedir(), 'sipeng', 'jev-effort-research', 'eval')
 const CACHE = join(OUT, 'context-cache.jsonl')
 const CASES = join(OUT, 'context-cases.jsonl')
-const FOLLOWUPS = join(OUT, 'context-followups.jsonl')
 const REPORT = join(OUT, 'context-report.md')
 /** The probe run whose dumps tests/api-messages.ts copies: every main-loop dump it wrote, beside its transcript. */
 const PROBE_OUT = '/tmp/magpie-probe-recheck-JQE9/out'
@@ -63,9 +57,8 @@ const PRICE_CACHED = 0.01
 const BUDGET_USD = 2
 /** Claude Code sends at most this many messages, the first a user one. */
 const MAX_API_MESSAGES = 4096
-/** The old calibration rules: a deep call right 93% of the time; at most 0.5 false raises per 100 follow-ups. */
+/** The old calibration rule: a deep call right 93% of the time. */
 const DEEP_PRECISION = 0.93
-const DISSAT_FALSE_CAP = 0.5
 /** A rule's threshold is proposed only with at least this many prompts on its side; otherwise the deployed value stays. */
 const MIN_SUPPORT = 10
 
@@ -306,7 +299,7 @@ function answeringModel(t: Transcript, k: number): string | null {
   return null
 }
 
-/** One request to Jev: a labelled prompt's dialogue, or a follow-up window's. */
+/** One request to Jev: a labelled prompt's dialogue. */
 interface Ask {
   key: string
   session: string
@@ -346,30 +339,6 @@ function replayLabelled(): Replay {
     }
   }
   return { cases: out, asks }
-}
-
-// ---- the follow-up set --------------------------------------------------------------
-
-interface FollowRow { id: string; session: string; y: boolean; w: number; category: string }
-
-/** labels_rethink rows scored as the old calibration scored them: first-turn controls and rows without a usable state left out. */
-function replayFollowUps(): { rows: Array<FollowRow & { ask: string }>; asks: Map<string, Ask>; withTranscript: number } {
-  const labels = new Map(readJsonl(join(RESEARCH, 'labels_rethink.jsonl')).map((r) => [r.id, r]))
-  const states = new Map(readJsonl(join(RESEARCH, 'followups', 'states.jsonl')).map((r) => [r.id, r]))
-  const asks = new Map<string, Ask>()
-  const rows: Array<FollowRow & { ask: string }> = []
-  for (const s of readJsonl(join(RESEARCH, 'followups', 'sample400.jsonl'))) {
-    const st = states.get(s.id)
-    const lab = labels.get(s.id)
-    if (!st || !lab || st.first_turn || st.exclude_with_summary) continue
-    const window = s.messages as ApiMessage[]
-    const input = withPrompt(jevDialogue(window.slice(0, s.lastUser)), s.prompt)
-    const key = `followup#${s.id}`
-    asks.set(key, { key, session: `followup:${s.session}`, order: s.turn, input, followUp: true, model: null })
-    rows.push({ id: s.id, session: s.session, y: lab.needs_rethink === true, w: st.weight, category: lab.category, ask: key })
-  }
-  const withTranscript = rows.filter((r) => transcriptPaths(r.session).length > 0).length
-  return { rows, asks, withTranscript }
 }
 
 // ---- Jev, cached ----------------------------------------------------------------------
@@ -450,13 +419,9 @@ function setup(): { cfg: ModConfig; jev: CachedJev; model: string } {
   return { cfg, model, jev: new CachedJev({ ...cfg.jev, apiKey, deadlineMs: EVAL_DEADLINE_MS }, model, new Limiter()) }
 }
 
-/** The four-question ask the hook makes on a person's prompt after an agent turn; its history only shapes the raise, never the request. */
-const FOLLOW_UP: FollowUpAsk = { prevMax: 'medium', prevDissatisfied: false, prevStreak: 0, prevHiLosses: 0, shadow: true, advisorOption: false, advisorAvailable: false }
-
 interface Answer {
   profile: TaskProfile
   error: string | null
-  fault: number | null
   continues: number | null
   inputTokens: number
   cachedTokens: number
@@ -477,10 +442,10 @@ async function askAll(asks: Ask[], jev: CachedJev, bounds: Bounds): Promise<Map<
       for (const a of queues[next++]!) {
         const router = new EffortRouter({ jev: jev, bounds })
         router.useModel(a.model)
-        const d = await router.routeTask(a.input, null, a.followUp ? FOLLOW_UP : undefined)
+        const d = await router.routeTask(a.input, null, a.followUp)
         answers.set(a.key, {
           profile: d.profile!, error: d.jevError ?? null,
-          fault: d.followUp?.p ?? null, continues: d.followUp?.continues ?? null,
+          continues: d.followUp?.continues ?? null,
           inputTokens: d.jevUsage?.inputTokens ?? 0, cachedTokens: d.jevUsage?.cachedTokens ?? 0,
           latencyMs: d.jevLatencyMs, messages: a.input.length,
         })
@@ -493,7 +458,7 @@ async function askAll(asks: Ask[], jev: CachedJev, bounds: Bounds): Promise<Map<
 
 // ---- estimate --------------------------------------------------------------------------
 
-const QUESTION_TOKENS = { task: 1_200, both: 2_200 }
+const QUESTION_TOKENS = { task: 1_200, both: 1_500 }
 
 function estimate(asks: Ask[], model: string): { requests: number; tokens: number; fresh: number; usd: number } {
   const bySession = new Map<string, Ask[]>()
@@ -569,16 +534,15 @@ function weightedAuc(rows: Array<{ p: number; y: boolean; w: number }>): number 
 async function run(): Promise<void> {
   const { cfg, jev, model } = setup()
   const labelled = replayLabelled()
-  const follow = replayFollowUps()
-  const asks = [...labelled.asks.values(), ...follow.asks.values()]
+  const asks = [...labelled.asks.values()]
   const est = estimate(asks, model)
   console.log(`requests not cached: ${est.requests}; estimated ${est.tokens} input tokens (${est.fresh} fresh), about $${est.usd.toFixed(2)}`)
   if (est.usd > BUDGET_USD) throw new Error(`estimated spend $${est.usd.toFixed(2)} is over the $${BUDGET_USD} budget`)
   const answers = await askAll(asks, jev, cfg.bounds)
-  report(cfg, labelled, follow, answers, jev, est)
+  report(cfg, labelled, answers, jev, est)
 }
 
-function report(cfg: ModConfig, labelled: Replay, follow: ReturnType<typeof replayFollowUps>, answers: Map<string, Answer>, jev: CachedJev, est: ReturnType<typeof estimate>): void {
+function report(cfg: ModConfig, labelled: Replay, answers: Map<string, Answer>, jev: CachedJev, est: ReturnType<typeof estimate>): void {
   const deployed = getDeepThresholds()
   const lines: string[] = []
   const say = (s = '') => { lines.push(s); console.log(s) }
@@ -602,11 +566,11 @@ function report(cfg: ModConfig, labelled: Replay, follow: ReturnType<typeof repl
 
   say(`# Jev on the dialogue context (${policyVersion()}, ${TASK_SET_VERSION} + ${FOLLOWUP_SET_VERSION}, ${cfg.jev.model})`)
   say()
-  say(`Each labelled prompt was put to Jev with the conversation Claude Code held when it was typed: the transcript's branch up to the prompt (from the last compaction summary on), rebuilt as \`$.session.messages({ as: 'api' })\`, read by \`jevDialogue\`, the prompt appended with \`withPrompt\`, asked through \`EffortRouter.routeTask\` (task questions, plus the follow-up questions after an agent turn). Start levels are the router's (\`taskEffort\` with the answering model's table and the .env bounds ${cfg.bounds.min}..${cfg.bounds.max}); the hook's acknowledgement floor, same-task hold, fault raise and exploration are not applied, as in the old reports.`)
+  say(`Each labelled prompt was put to Jev with the conversation Claude Code held when it was typed: the transcript's branch up to the prompt (from the last compaction summary on), rebuilt as \`$.session.messages({ as: 'api' })\`, read by \`jevDialogue\`, the prompt appended with \`withPrompt\`, asked through \`EffortRouter.routeTask\` (task questions, plus the same-task question after an agent turn). Start levels are the router's (\`taskEffort\` with the answering model's table and the .env bounds ${cfg.bounds.min}..${cfg.bounds.max}); the hook's acknowledgement floor, same-task hold and exploration are not applied, as in the old reports.`)
   say()
   const gone = labelled.cases.filter((c) => c.skipped === 'transcript gone')
   const lost = labelled.cases.filter((c) => c.skipped === 'prompt not found')
-  say(`Labelled rows: ${labelled.cases.length}; replayed ${scored.length}; left out ${gone.length} whose transcript is gone (${new Set(gone.map((c) => c.session)).size} sessions) and ${lost.length} whose prompt row was not found. Distinct requests: ${labelled.asks.size} labelled prompts, ${follow.asks.size} follow-up windows. Jev failures kept as the prompt's outcome (heuristics): ${failed.length}.`)
+  say(`Labelled rows: ${labelled.cases.length}; replayed ${scored.length}; left out ${gone.length} whose transcript is gone (${new Set(gone.map((c) => c.session)).size} sessions) and ${lost.length} whose prompt row was not found. Distinct requests: ${labelled.asks.size} labelled prompts. Jev failures kept as the prompt's outcome (heuristics): ${failed.length}.`)
   say()
   say(`OpenAI spend for this eval (all requests in eval/context-cache.jsonl, OpenAI's counts): ${stored.length} requests, ${inTok} input tokens, ${cachedTok} of them read from OpenAI's cache, $${usd.toFixed(3)} at $${PRICE_FRESH}/M fresh and $${PRICE_CACHED}/M cached. This run: ${jev.fresh.calls} new requests, ${jev.fresh.inputTokens} input tokens (${jev.fresh.cachedTokens} cached); pre-run estimate ${est.tokens} tokens.`)
   const ctx = scored.map((c) => c.answer.inputTokens).filter((x) => x > 0).sort((a, b) => a - b)
@@ -741,27 +705,6 @@ function report(cfg: ModConfig, labelled: Replay, follow: ReturnType<typeof repl
   say(`Untrusted at 0.35 now: ${J.filter((c) => !typeTrusted(c.answer.profile)).length} of ${J.length}.`)
   say()
 
-  // ---- dissat
-  say('## Fault threshold (JEV_OPUS_DISSAT_YES)')
-  say()
-  const F = follow.rows.map((r) => ({ ...r, p: answers.get(r.ask)!.fault ?? -1 }))
-  const W = F.reduce((s, r) => s + r.w, 0)
-  const at = (t: number) => ({
-    tp: (F.filter((r) => r.y && r.p >= t).reduce((s, r) => s + r.w, 0) / W) * 100,
-    fp: (F.filter((r) => !r.y && r.p >= t).reduce((s, r) => s + r.w, 0) / W) * 100,
-    fn: (F.filter((r) => r.y && r.p < t).reduce((s, r) => s + r.w, 0) / W) * 100,
-  })
-  say(`Your labels have no fault label. The threshold is chosen as before on jev-effort-research's follow-up set (labels_rethink.jsonl: needs_rethink by the majority of Opus, Fable and Codex; weighted by followups/states.jsonl, first-turn controls and rows without a state left out): n=${F.length}, ${F.filter((r) => r.y).length} faults, no answer on ${F.filter((r) => r.p < 0).length}. The transcripts of only ${follow.withTranscript} of them remain, so each is replayed on the window that set stored (the previous prompt, the agent's turn, the follow-up) through jevDialogue, with the deployed four questions. Weighted AUC ${weightedAuc(F).toFixed(3)}. Rule: the lowest threshold with at most ${DISSAT_FALSE_CAP} false raises per 100 follow-ups.`)
-  say()
-  table(['threshold', 'correct raises / 100', 'false / 100', 'missed / 100'], [0.5, 0.6, 0.7, 0.8, 0.9, 0.93, 0.95, 0.98, 0.99].map((t) => { const x = at(t); return [t, x.tp.toFixed(1), x.fp.toFixed(1), x.fn.toFixed(1)] }))
-  const dissat = [...new Set(F.map((r) => r.p))].sort((a, b) => a - b).find((t) => at(t).fp <= DISSAT_FALSE_CAP + 1e-9)
-  if (dissat !== undefined) { const x = at(dissat); say(`Rule result: DISSAT_YES ${dissat.toFixed(3)}: per 100 follow-ups ${x.tp.toFixed(1)} correct raises, ${x.fp.toFixed(1)} false, ${x.fn.toFixed(1)} missed.`) }
-  else say('Rule result: no threshold keeps false raises within the cap.')
-  const asked = P.filter((c) => c.answer.fault !== null)
-  say()
-  say(`On your labelled prompts the fault question was asked ${asked.length} times (prompts after an agent turn); it would fire on ${asked.filter((c) => c.answer.fault! >= cfg.followUp.yes).length} at the deployed ${cfg.followUp.yes}${dissat !== undefined ? ` and on ${asked.filter((c) => c.answer.fault! >= dissat).length} at ${dissat.toFixed(3)}` : ''}.`)
-  say()
-
   say('## Proposed .env values')
   say()
   const supported = (t: number | undefined, n: number) => t !== undefined && n >= MIN_SUPPORT
@@ -772,15 +715,13 @@ function report(cfg: ModConfig, labelled: Replay, follow: ReturnType<typeof repl
   say('```')
   say(`JEV_OPUS_DEEP_YES=${yesOut}`)
   say(`JEV_OPUS_DEEP_NO=${noOut}`)
-  say(`JEV_OPUS_DISSAT_YES=${dissat === undefined ? cfg.followUp.yes : dissat.toFixed(2)}`)
   say('```')
   say()
-  say('Each threshold is chosen and scored on the same prompts, so its numbers are optimistic; the deep labels are derived from levels, and the fault labels are three models\' majority on a shortened context.')
+  say('Each threshold is chosen and scored on the same prompts, so its numbers are optimistic; the deep labels are derived from levels.')
 
-  writeJsonl(CASES, scored.map((c) => ({ set: c.set, id: c.id, by: c.by, model: c.model, label: { kind: c.kind, effort: c.effort }, jev: { kind: c.got, confidence: c.answer.profile.typeConfidence, deep: c.answer.profile.deep, fault: c.answer.fault, continues: c.answer.continues, source: c.answer.profile.source, error: c.answer.error }, effort: c.effortGot, messages: c.answer.messages, inputTokens: c.answer.inputTokens, cachedTokens: c.answer.cachedTokens, text: c.text.trim().slice(0, 80) })))
-  writeJsonl(FOLLOWUPS, F.map((r) => ({ id: r.id, session: r.session, needsRethink: r.y, weight: r.w, category: r.category, p: r.p, messages: answers.get(r.ask)!.messages })))
+  writeJsonl(CASES, scored.map((c) => ({ set: c.set, id: c.id, by: c.by, model: c.model, label: { kind: c.kind, effort: c.effort }, jev: { kind: c.got, confidence: c.answer.profile.typeConfidence, deep: c.answer.profile.deep, continues: c.answer.continues, source: c.answer.profile.source, error: c.answer.error }, effort: c.effortGot, messages: c.answer.messages, inputTokens: c.answer.inputTokens, cachedTokens: c.answer.cachedTokens, text: c.text.trim().slice(0, 80) })))
   writeFileSync(REPORT, lines.join('\n') + '\n', { mode: 0o600 })
-  console.log(`report: ${REPORT}\ncases: ${CASES}\nfollow-ups: ${FOLLOWUPS}`)
+  console.log(`report: ${REPORT}\ncases: ${CASES}`)
 }
 
 function c_isJev(c: Scored): boolean {
@@ -792,15 +733,13 @@ if (cmd === 'verify') verify()
 else if (cmd === 'estimate') {
   const cfg = modConfig(parseEnvFile(readFileSync(join(DIR, '.env'), 'utf8')))
   const labelled = replayLabelled()
-  const follow = replayFollowUps()
   const skipped = labelled.cases.filter((c) => c.skipped)
   console.log(`labelled rows ${labelled.cases.length}: replayable ${labelled.cases.length - skipped.length}, transcript gone ${skipped.filter((c) => c.skipped === 'transcript gone').length}, prompt not found ${skipped.filter((c) => c.skipped === 'prompt not found').length}`)
   for (const s of SETS) for (const person of [true, false]) {
     const cs = labelled.cases.filter((c) => c.set === s.set && isPersonLabel(c) === person)
     if (cs.length) console.log(`  ${s.set} ${person ? 'person' : 'opus+sonnet'}: ${cs.length} rows, ${cs.filter((c) => !c.skipped).length} replayable`)
   }
-  console.log(`follow-up windows: ${follow.asks.size}`)
-  const e = estimate([...labelled.asks.values(), ...follow.asks.values()], cfg.jev.model!)
+  const e = estimate([...labelled.asks.values()], cfg.jev.model!)
   console.log(`requests not cached: ${e.requests}; estimated ${e.tokens} input tokens, ${e.fresh} fresh; about $${e.usd.toFixed(2)}`)
   const sizes = [...labelled.asks.values()].map((a) => a.input.reduce((s, m) => s + estimateTokens(m.content), 0)).sort((a, b) => a - b)
   console.log(`labelled dialogue tokens (estimate): median ${sizes[Math.floor(sizes.length / 2)]}, p90 ${sizes[Math.floor(sizes.length * 0.9)]}, max ${sizes.at(-1)}`)

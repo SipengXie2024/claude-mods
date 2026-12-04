@@ -7,16 +7,16 @@ import { JevClient, type JevIo } from '../src/jev'
 import { Ladder } from '../src/ladder'
 import { isRoutedModel as routed, modelLabel } from '../src/model'
 import { exploreStart, normalizeBounds, policyVersion, taskEffort, type Bounds } from '../src/policy'
-import { EffortRouter, type FollowUpAsk } from '../src/router'
+import { EffortRouter } from '../src/router'
 import type { EffortDecision, TaskProfile } from '../src/types'
 
 /**
- * Jev effort routing per prompt (policy.v18). `prompt.submit` decides a
- * human prompt's start level: the task level from Jev (or heuristics), the
- * follow-up fault raise, a short acknowledgement's floor, the carry-over of a
- * check that kept failing, and exploration. Jev reads the conversation as
- * Claude Code holds it (src/dialogue.ts), newest message last, and answers the
- * task and follow-up questions in one request. `turn.step` sends that level on
+ * Jev effort routing per prompt (policy.v19). `prompt.submit` decides a
+ * human prompt's start level: the task level from Jev (or heuristics), a short
+ * acknowledgement's floor, the same-task level hold, the carry-over of a check
+ * that kept failing, and exploration. Jev reads the conversation as Claude
+ * Code holds it (src/dialogue.ts), newest message last, and answers the task
+ * and same-task questions in one request. `turn.step` sends that level on
  * every request of the turn; a subagent's run is decided at its first request
  * from its newest message (its brief, or the message that resumed it). Notes
  * other plugins append are recorded (`session.append`) and kept out of Jev's
@@ -52,8 +52,6 @@ const ACK_MAX_CHARS = 20
 const CONTINUE_YES = 0.5
 /** Stop reasons that leave the work unfinished. */
 const UNFINISHED_STOPS = new Set(['max_tokens', 'model_context_window_exceeded'])
-/** Fixed text, as jev-opus NOTES['advisor.v1']. */
-export const ADVISOR_NOTE = 'The user says the previous attempt got something wrong, and it already ran at the highest available effort. Before continuing, call the advisor tool for a second opinion on the approach.'
 const STORE_SESSIONS = 200
 /** Band lines kept at most, the main loop's and the subagents'; a done subagent's is dropped first. */
 const BAND_AGENTS = 64
@@ -110,7 +108,6 @@ interface Held {
 interface SessionRecord {
   max: Effort
   last: Effort
-  followUp: { yes: boolean; streak: number; hiLosses: number } | null
   at: number
   /** prompts started so far: the journal's prompt number */
   prompt: number
@@ -257,7 +254,7 @@ async function readRecord($: $, session: string): Promise<SessionRecord | null> 
   const v = (await $.store.get(storeKey(session))) as Partial<SessionRecord> | undefined
   if (!v || !isEffort(v.max) || !isEffort(v.last)) return null
   return {
-    max: v.max, last: v.last, followUp: v.followUp ?? null, at: v.at ?? 0,
+    max: v.max, last: v.last, at: v.at ?? 0,
     prompt: typeof v.prompt === 'number' ? v.prompt : 0, carry: v.carry === true, unfinished: v.unfinished === true, pinned: v.pinned === true,
     taskMax: isEffort(v.taskMax) ? v.taskMax : v.max,
   }
@@ -270,8 +267,8 @@ async function writeRecord($: $, session: string, rec: SessionRecord): Promise<v
 }
 
 /** A fresh record for a new prompt that starts at `effort`; `taskMax` carries a continuing task's highest level, else the start. */
-const freshRecord = (prev: SessionRecord | null, effort: Effort, at: number, followUp: SessionRecord['followUp'], taskMax: Effort = effort): SessionRecord => ({
-  max: effort, last: effort, followUp, at, prompt: (prev?.prompt ?? 0) + 1, carry: false, unfinished: false, pinned: pinned === true, taskMax: maxEffort(taskMax, effort),
+const freshRecord = (prev: SessionRecord | null, effort: Effort, at: number, taskMax: Effort = effort): SessionRecord => ({
+  max: effort, last: effort, at, prompt: (prev?.prompt ?? 0) + 1, carry: false, unfinished: false, pinned: pinned === true, taskMax: maxEffort(taskMax, effort),
 })
 
 /** The session's pin as the store holds it, read once per module load. */
@@ -284,24 +281,6 @@ async function savePin($: $, session: string, value: boolean): Promise<void> {
   pinned = value
   const rec = await readRecord($, session)
   if (rec) await writeRecord($, session, { ...rec, pinned: value })
-}
-
-/**
- * Whether the main loop's last `advisor_tool` reminder offered the advisor, as Claude Code sent it and
- * as the model read it. Claude Code offers the advisor to Claude models alone (11-20 to 11-30: none of
- * 36 sessions run only on Neon and 17 only on GPT got the reminder, and the 75 of Magpie's 83 advisor
- * asks whose waiting request was found all waited in a Claude request), and says "The advisor tool is
- * no longer available" when it takes it away;
- * advisor-guard has the model read "Never consult the advisor tool." in its place under Fable and Mythos.
- * The advisor setting alone said nothing of either. False until a reminder came.
- */
-let mainAdvisor = false
-const ADVISOR_WITHHELD = /no longer available|Never consult the advisor tool/
-/** Models advisor-guard tells never to consult the advisor (its PREMIUM). */
-const NO_ADVISOR_MODEL = /fable|mythos/i
-
-async function advisorAvailable($: $): Promise<boolean> {
-  return mainAdvisor && !NO_ADVISOR_MODEL.test(await $.session.model())
 }
 
 /** Fixed codes only: an evaluator error can quote a URL or a server's text. */
@@ -342,7 +321,7 @@ function record(d: EffortDecision, extra: Record<string, unknown> & { at: number
     ...(d.jevError ? { jevError: errorCode(d.jevError) } : {}),
     ...(d.jevProvider ? { jevProvider: d.jevProvider } : {}),
     ...(d.jevUsage ? { jevUsage: d.jevUsage } : {}),
-    ...(d.followUp ? { followUp: { ...d.followUp, ...(d.followUp.p !== undefined ? { p: round(d.followUp.p) } : {}), error: errorCode(d.followUp.error) } } : {}),
+    ...(d.followUp ? { followUp: { ...(d.followUp.continues !== undefined ? { continues: round(d.followUp.continues) } : {}), ...(d.followUp.error ? { error: errorCode(d.followUp.error) } : {}), latencyMs: d.followUp.latencyMs } } : {}),
     ...(d.explore ? { explore: d.explore } : {}),
     ...(d.carry ? { carry: d.carry } : {}),
     policy: d.policyVersion ?? policyVersion(),
@@ -396,19 +375,6 @@ function bandLine(s: BandStatus): string {
   return parts.join(' · ')
 }
 
-/** The follow-up questions' history for a human prompt that comes after an agent turn. */
-async function followUpAsk($: $, prev: SessionRecord, cfg: ModConfig): Promise<FollowUpAsk> {
-  return {
-    prevMax: prev.max,
-    prevDissatisfied: prev.followUp?.yes === true,
-    prevStreak: prev.followUp?.streak ?? 0,
-    prevHiLosses: prev.followUp?.hiLosses ?? 0,
-    shadow: cfg.followUp.mode === 'shadow',
-    advisorOption: cfg.followUp.advisor,
-    advisorAvailable: cfg.followUp.advisor ? await advisorAvailable($) : false,
-  }
-}
-
 /** Set a decision's level after the router's, with the reason that moved it there. */
 function moveTo(d: EffortDecision, effort: Effort, reason: string): void {
   d.reasons.push(reason)
@@ -417,12 +383,11 @@ function moveTo(d: EffortDecision, effort: Effort, reason: string): void {
 }
 
 /**
- * Start decision for a prompt about to start the main loop's turn; null when
- * the session's model is not routed or a /effort pin holds. A human prompt
- * gets the follow-up raise, the acknowledgement floor, the carry-over (Opus)
- * and exploration on top of its task level.
+ * Start decision for a prompt about to start the main loop's turn. A human
+ * prompt gets the acknowledgement floor, the same-task level hold, the
+ * check-failure carry-over and exploration on top of its task level.
  */
-async function routePrompt($: $, raw: string, origin: string): Promise<{ advisor: boolean } | null> {
+async function routePrompt($: $, raw: string, origin: string): Promise<void> {
   const { cfg, client, keyError, dir, mainEffort } = await load($)
   const human = HUMAN_ORIGINS.has(origin)
   const text = origin === 'channel' ? unwrapChannel(raw) : raw
@@ -437,20 +402,20 @@ async function routePrompt($: $, raw: string, origin: string): Promise<{ advisor
     loop.clientEffort = null
   }
   const model = await $.session.model()
-  if (!routed(model)) return null
+  if (!routed(model)) return
 
   const continued = loop.ladder
   startPrompt(loop, text, cfg)
   if (pinned || mainEffort) {
     loop.next = { kind: 'prompt', task: null }
-    await writeRecord($, session, freshRecord(prev, pinned ? loop.effort ?? prev?.last ?? cfg.bounds.min : mainEffort!, await $.clock.now(), null))
-    return null
+    await writeRecord($, session, freshRecord(prev, pinned ? loop.effort ?? prev?.last ?? cfg.bounds.min : mainEffort!, await $.clock.now()))
+    return
   }
 
   const messages = (await $.session.messages({ as: 'api' })) as ApiMessage[]
   const dialogue = withPrompt(jevDialogue(messages, notes), text)
-  // The follow-up questions need an agent turn before the prompt to judge.
-  const followUp = human && cfg.followUp.mode && prev && messages.some((m) => m.role === 'assistant') ? await followUpAsk($, prev, cfg) : undefined
+  // The same-task question needs an agent turn before the prompt to judge.
+  const followUp = human && prev !== null && messages.some((m) => m.role === 'assistant')
   loop.router.useJev(client ? client.bind(io($)) : null, keyError)
   loop.router.useModel(model)
   const decision = await loop.router.routeTask(dialogue, loop.effort, followUp)
@@ -477,7 +442,7 @@ async function routePrompt($: $, raw: string, origin: string): Promise<{ advisor
       level = clampEffort(prev.taskMax, bounds.min, bounds.max)
       if (rank(level) > rank(decision.effort)) moveTo(decision, level, `same task (${f!.continues!.toFixed(2)}) → stays at ${level}`)
     }
-    const continues = sameTask || ack || (f?.yes === true && !f.shadow) || (prev.unfinished && trimmed.length <= ACK_MAX_CHARS)
+    const continues = sameTask || ack || (prev.unfinished && trimmed.length <= ACK_MAX_CHARS)
     if (continues) {
       loop.ladder = continued
       taskCarry = prev.taskMax
@@ -505,20 +470,15 @@ async function routePrompt($: $, raw: string, origin: string): Promise<{ advisor
   }
 
   const at = await $.clock.now()
-  const rec = freshRecord(prev, decision.effort, at, f ? { yes: f.yes, streak: f.streak, hiLosses: f.hiLosses } : null, taskCarry ?? decision.effort)
+  const rec = freshRecord(prev, decision.effort, at, taskCarry ?? decision.effort)
   await writeRecord($, session, rec)
   loop.next = { kind: 'prompt', task: decision }
-  const advisor = f?.advisor === true
   warnKey($, keyError)
   warnAuth($, decision)
-  if (f?.raisedTo) $.ui.toast(`Jev: your message says the last turn went wrong → ${f.raisedTo}`)
   if (decision.carry) $.ui.toast(`Jev: a check still fails after a change → ${decision.effort}`)
-  if (advisor) $.ui.toast('Jev: asking the model to consult the advisor')
   await journal($, dir, record(decision, {
     at, session, agent: MAIN, event: 'prompt', prompt: rec.prompt, origin, model, ...taggedField(loop),
-    ...(f ? { correction: f.yes, advisorAvailable: followUp?.advisorAvailable } : {}),
   }))
-  return { advisor }
 }
 
 /** What starts the main loop's next turn when no human prompt does: a continuation, or a slash command. */
@@ -601,7 +561,7 @@ async function startOfTurn($: $, loop: Loop, key: string, cfg: ModConfig, client
   warnAuth($, d)
   if (key === MAIN) {
     const session = await $.session.id()
-    await writeRecord($, session, freshRecord(await readRecord($, session), d.effort, await $.clock.now(), null))
+    await writeRecord($, session, freshRecord(await readRecord($, session), d.effort, await $.clock.now()))
   }
   return d
 }
@@ -759,28 +719,17 @@ function holdSubagent(agentId: string, loop: Loop, carry: boolean): void {
 }
 
 export const register: Register = (on) => {
-  mainAdvisor = false
-  on('prompt.attachment', { type: 'advisor_tool' }, async ($, e, next) => {
-    const out = await next(e)
-    if (e.agentId === undefined) mainAdvisor = out.text !== null && !ADVISOR_WITHHELD.test(e.text) && !ADVISOR_WITHHELD.test(out.text)
-    return out
-  })
-
   on('prompt.submit', async ($, e, next) => {
     // A prompt delivered into a running turn joins that turn's steps.
     if (e.turnId !== undefined) return next(e)
-    let context = e.context
     try {
       if (CONTINUING_ORIGINS.has(e.origin.kind)) await markTurn($, 'continue', e.text)
       else if (SLASH_COMMAND.test(e.text.trim())) await markTurn($, 'command', e.text)
-      else {
-        const routed = await routePrompt($, e.text, e.origin.kind)
-        if (routed?.advisor) context = [...(e.context ?? []), ADVISOR_NOTE]
-      }
+      else await routePrompt($, e.text, e.origin.kind)
     } catch (err) {
       $.ui.log(`jev: prompt routing failed (${(err as Error)?.name ?? 'error'})`, { to: 'debug' })
     }
-    return next(context === e.context ? e : { ...e, context })
+    return next(e)
   }).catch(($, e, next) => next(e))
 
   on('tool.call', async ($, e, next) => {

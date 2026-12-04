@@ -1,6 +1,6 @@
 import type { On, Register } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
-import { ADVISOR_NOTE, fixedEffort } from './register'
+import { fixedEffort } from './register'
 import { jevDialogue } from '../src/dialogue'
 import { mainBeforeChannel } from '../tests/api-messages'
 
@@ -25,7 +25,6 @@ const ENV = [
   // Starts at high or above: these tests drive the ladder, carry-over and pins from a fixed start; the per-model tables have tests of their own.
   'JEV_OPUS_MIN_EFFORT=high',
   'JEV_OPUS_MAX_EFFORT=max',
-  'JEV_OPUS_DISSAT_YES=0.75',
   'JEV_OPUS_EXPLORE=0',
 ].join('\n')
 
@@ -86,11 +85,11 @@ const TYPES = ['chat', 'explain', 'operate', 'write', 'design', 'code', 'researc
 /** The newest message of a Jev input: what the decision is about. */
 const latest = (input: JevInput) => input.at(-1)?.content ?? ''
 
-/** Deterministic Jev: a code task; the newest message faults the last turn on 不对 or wrong. */
+/** Deterministic Jev: a code task; the newest message continues the task on 继续, 不对, wrong or 还是. */
 export function stubJev(questions: string[], input: JevInput): Answers {
   const out: Answers = {}
   if (questions.includes('task_type')) Object.assign(out, { task_type: choice('code', TYPES), deep: { noul: 0.3 } })
-  if (questions.includes('dissatisfied')) out.dissatisfied = { noul: /不对|wrong/.test(latest(input)) ? 0.9 : 0.1 }
+  if (questions.includes('continues')) out.continues = { noul: /继续|不对|wrong|还是/.test(latest(input)) ? 0.9 : 0.1 }
   return out
 }
 
@@ -232,7 +231,7 @@ describe('task routing', () => {
     expect(sent(w)).toEqual(['high', 'high', 'high', 'high', 'high'])
     expect(journal(w).map((r) => r.event)).toEqual(['prompt', 'step', 'check', 'check', 'check'])
     expect(rows(w, 'check').map((r) => r.outcome)).toEqual(['first-failure', 'repeat-failure', 'pass'])
-    expect(rows(w, 'step')[0]).toMatchObject({ model: OPUS, sessionEffort: 'high', effort: 'high', policy: 'policy.v18' })
+    expect(rows(w, 'step')[0]).toMatchObject({ model: OPUS, sessionEffort: 'high', effort: 'high', policy: 'policy.v19' })
     // Jev is asked once, for the task: no step questions.
     expect(w.asks.map((a) => a.questions)).toEqual([['task_type', 'deep']])
     expect(w.status).toEqual([])
@@ -639,18 +638,18 @@ describe('carry-over (Opus)', () => {
     expect(rows(w, 'outcome').at(-1)).toMatchObject({ raisesPassed: 1, carry: 0 })
   })
 
-  test('decision 9: a fault-yes follow-up continues the work; the higher of the two raises wins', async ($, on) => {
+  test('decision 9: a same-task follow-up continues the work and carries the failing check', async ($, on) => {
     const w = world(on)
     await firstTurn($, w)
     await submit($, '不对，还是报错')
-    expect(rows(w, 'prompt').at(-1)).toMatchObject({ effort: 'xhigh', carry: { from: 'high', to: 'xhigh' }, followUp: { yes: true, raisedTo: 'xhigh' }, correction: true })
+    expect(rows(w, 'prompt').at(-1)).toMatchObject({ effort: 'xhigh', carry: { from: 'high', to: 'xhigh' }, followUp: { continues: 0.9 } })
   })
 
   test('decision 9: a new task does not carry', async ($, on) => {
     const w = world(on)
     await firstTurn($, w)
     await submit($, 'now write the changelog entry for the release')
-    expect(rows(w, 'prompt').at(-1)).toMatchObject({ effort: 'high', correction: false })
+    expect(rows(w, 'prompt').at(-1)).toMatchObject({ effort: 'high', followUp: { continues: 0.1 } })
     expect(rows(w, 'prompt').at(-1)!.carry).toBeUndefined()
   })
 
@@ -701,7 +700,7 @@ describe('/effort pin', () => {
   })
 
   test('decision 5: the pin survives a restart through the store', async ($, on) => {
-    const w = world(on, { store: { 'session:sess-1': { max: 'low', last: 'low', followUp: null, at: 1, prompt: 3, carry: false, unfinished: false, pinned: true } } })
+    const w = world(on, { store: { 'session:sess-1': { max: 'low', last: 'low', at: 1, prompt: 3, carry: false, unfinished: false, pinned: true } } })
     await submit($, 'fix the crash in parser.ts')
     await step($, 0, 'medium')
     expect(sent(w)).toEqual(['medium'])
@@ -738,7 +737,7 @@ describe('/effort pin', () => {
   })
 })
 
-describe('follow-up signal', () => {
+describe('follow-up and acknowledgement', () => {
   const history = (w: World) => {
     w.messages = [
       { role: 'user', content: 'add a unit test for add() and fix the bug' },
@@ -748,88 +747,27 @@ describe('follow-up signal', () => {
     ]
   }
 
-  test('a fault raises the next prompt one level above the previous prompt\'s highest', async ($, on) => {
+  test('a follow-up asks task_type, deep and continues in one request and keeps the task level without raising or adding context', async ($, on) => {
     const w = world(on)
     await submit($, 'add a unit test for add() and fix the bug')
     await step($, 0)
-    await bash(w, $, 'npm test', true)
-    await step($, 1)
     history(w)
     await submit($, '不对，你做错了')
     await step($, 0)
-    expect(sent(w)).toEqual(['high', 'high', 'xhigh'])
+    expect(sent(w)).toEqual(['high', 'high'])
+    expect(w.contexts.at(-1)).toBeUndefined()
     const prompt = rows(w, 'prompt').at(-1)!
-    expect(prompt.followUp).toMatchObject({ yes: true, prevMax: 'high', raisedTo: 'xhigh', streak: 1, advisor: false })
-    expect(prompt).toMatchObject({ prompt: 2, correction: true })
-    // One request asks the task and the follow-up questions over the conversation: the turn's final reply, the new message last.
-    expect(w.asks.at(-1)!.questions).toEqual(['task_type', 'deep', 'dissatisfied', 'continues'])
+    expect(prompt).toMatchObject({ prompt: 2, effort: 'high', followUp: { continues: 0.9 } })
+    expect(w.asks.at(-1)!.questions).toEqual(['task_type', 'deep', 'continues'])
     expect(w.asks.at(-1)!.input).toEqual([
       { role: 'user', content: 'add a unit test for add() and fix the bug' },
       { role: 'assistant', content: 'All tests pass.' },
       { role: 'user', content: '不对，你做错了' },
     ])
-    expect(w.toasts.some((t) => t.includes('xhigh'))).toBe(true)
-  })
-
-  test('the previous prompt\'s outcome survives a restart through the store', async ($, on) => {
-    const w = world(on, { store: { 'session:sess-1': { max: 'high', last: 'medium', followUp: null, at: 1 } } })
-    history(w)
-    await submit($, '不对，你做错了')
-    await step($, 0)
-    expect(sent(w)).toEqual(['xhigh'])
-  })
-
-  test('no fault: the task level stands', async ($, on) => {
-    const w = world(on, { store: { 'session:sess-1': { max: 'high', last: 'high', followUp: null, at: 1 } } })
-    history(w)
-    await submit($, 'now add a README section for add()')
-    await step($, 0)
-    expect(sent(w)).toEqual(['high'])
-    expect(journal(w)[0]!.followUp).toMatchObject({ yes: false })
-  })
-
-  /** The advisor reminder Claude Code sends the main loop when it offers the advisor tool. */
-  const offered = ($: any, text = '# Advisor Tool\n\nCall advisor BEFORE substantive work.') =>
-    $.prompt.attachment({ type: 'advisor_tool', text, origin: { kind: 'engine' } } as never)
-  const faulted = { 'session:sess-1': { max: 'max', last: 'max', followUp: { yes: true, streak: 1, hiLosses: 1 }, at: 1 } }
-
-  test('a fault after the previous prompt already ran at max adds the advisor note', async ($, on) => {
-    const w = world(on, { settings: { advisorModel: 'fable' }, store: faulted })
-    history(w)
-    await offered($)
-    await submit($, '不对，还是错的')
-    await step($, 0)
-    expect(w.contexts.at(-1)).toEqual([ADVISOR_NOTE])
-    expect(journal(w)[0]!.followUp).toMatchObject({ yes: true, advisor: true, streak: 2 })
-  })
-
-  test('no advisor reminder reached the main loop: no note, the advisor setting alone says nothing', async ($, on) => {
-    // Claude Code offers no advisor to Neon or GPT, whatever advisorModel says
-    const w = world(on, { model: 'hakimi/gemini-4-neon[1m]', settings: { advisorModel: 'fable' }, store: faulted })
-    history(w)
-    await submit($, '不对，还是错的')
-    expect(w.contexts.at(-1)).toBeUndefined()
-  })
-
-  test('an advisor Claude Code took away, or one advisor-guard withholds, gets no note', async ($, on) => {
-    const w = world(on, { settings: { advisorModel: 'fable' }, store: faulted })
-    history(w)
-    await offered($)
-    await offered($, 'The advisor tool is no longer available; disregard the earlier advisor instructions.')
-    await submit($, '不对，还是错的')
-    expect(w.contexts.at(-1)).toBeUndefined()
-  })
-
-  test('a Mythos main loop gets no note: advisor-guard tells it never to consult the advisor', async ($, on) => {
-    const w = world(on, { model: 'claude/claude-mythos-5-1[1m]', settings: { advisorModel: 'fable' }, store: faulted })
-    history(w)
-    await offered($)
-    await submit($, '不对，还是错的')
-    expect(w.contexts.at(-1)).toBeUndefined()
   })
 
   test('a short acknowledgement never starts below the previous prompt\'s level', async ($, on) => {
-    const w = world(on, { env: NO_KEY, store: { 'session:sess-1': { max: 'xhigh', last: 'high', followUp: null, at: 1 } } })
+    const w = world(on, { env: NO_KEY, store: { 'session:sess-1': { max: 'xhigh', last: 'high', at: 1 } } })
     await submit($, '好的')
     await step($, 0)
     await submit($, '继续')
@@ -840,43 +778,22 @@ describe('follow-up signal', () => {
 })
 
 describe('non-human turns', () => {
-  /** Two prompts, the second a fault, each completed; optionally a background report in between and after. */
-  const run = async ($: any, w: World, withNotification: boolean) => {
-    await submit($, '修复 parser 的 bug')
-    await step($, 0)
-    await bash(w, $, 'npm test', true)
-    await step($, 1)
-    await complete($)
-    say(w, 'user', '修复 parser 的 bug'); say(w, 'assistant', '修好了')
-    await submit($, '不对，还是报错')
+  test('B4 / decision 8: a background report neither resets the task level nor asks Jev', async ($, on) => {
+    const w = world(on, { store: { 'session:sess-1': { max: 'high', last: 'high', at: 1, prompt: 1, carry: false, unfinished: false, pinned: false, taskMax: 'xhigh' } } })
+    await submit($, '继续修复 parser 的 bug')
     await step($, 0, 'xhigh', { turnId: 'turn-2' })
     await complete($)
-    say(w, 'user', '不对，还是报错'); say(w, 'assistant', '这次修好了')
-    if (withNotification) {
-      const note = '<task-notification><task-id>b1</task-id><status>completed</status><summary>Background command finished</summary></task-notification>'
-      await submitAs($, note, 'task-notification')
-      await step($, 0, 'xhigh', { turnId: 'turn-3' })
-      await complete($)
-      say(w, 'user', note); say(w, 'assistant', '后台任务完成了')
-    }
-    await submit($, '还是不对')
+    say(w, 'user', '继续修复 parser 的 bug'); say(w, 'assistant', '这次修好了')
+    const note = '<task-notification><task-id>b1</task-id><status>completed</status><summary>Background command finished</summary></task-notification>'
+    await submitAs($, note, 'task-notification')
+    await step($, 0, 'xhigh', { turnId: 'turn-3' })
+    await complete($)
+    say(w, 'user', note); say(w, 'assistant', '后台任务完成了')
+    await submit($, '继续看下一个函数')
     await step($, 0, 'xhigh', { turnId: 'turn-4' })
-    return rows(w, 'prompt').at(-1)!
-  }
-
-  test('B4 / decision 8: a background report between two faults neither resets the follow-up history nor asks Jev', async ($, on) => {
-    const control = world(on)
-    const p = await run($, control, false)
-    expect(p.followUp).toMatchObject({ yes: true, streak: 2, hiLosses: 1, prevMax: 'xhigh' })
-  })
-
-  test('B4 / decision 8: the same two faults with a background report in between', async ($, on) => {
-    const w = world(on)
-    const p = await run($, w, true)
-    expect(p.followUp).toMatchObject({ yes: true, streak: 2, hiLosses: 1, prevMax: 'xhigh' })
     // the report's turn: no Jev ask, no prompt row, the last prompt's level
-    expect(rows(w, 'prompt').length).toBe(3)
-    expect(rows(w, 'step').find((r) => r.turnId === 'turn-3')).toMatchObject({ effort: 'xhigh', reasons: ['continues the last prompt'], source: 'local' })
+    expect(rows(w, 'prompt').length).toBe(2)
+    expect(rows(w, 'step').find((r) => r.turnId === 'turn-3')).toMatchObject({ effort: 'high', reasons: ['continues the last prompt'], source: 'local' })
   })
 
   test('B4b / decision 8: a background report keeps the tagged range and the open checks', async ($, on) => {
@@ -919,15 +836,12 @@ describe('non-human turns', () => {
     expect(w.asks.at(-1)!.input.some((m) => m.content.includes('<command-'))).toBe(false)
   })
 
-  test('B6 / decision 8: a Telegram message is a human prompt: the follow-up is asked on its own words', async ($, on) => {
-    const w = world(on)
-    await submit($, 'fix the parser bug')
-    await step($, 0)
-    await complete($)
+  test('B6 / decision 8: a Telegram message is a human prompt: the same-task question is asked on its own words', async ($, on) => {
+    const w = world(on, { store: { 'session:sess-1': { max: 'high', last: 'high', at: 1, prompt: 1, carry: false, unfinished: false, pinned: false, taskMax: 'xhigh' } } })
     say(w, 'user', 'fix the parser bug'); say(w, 'assistant', 'fixed')
     await submitAs($, '<channel source="plugin:telegram:telegram" chat_id="1" message_id="2" user="u" user_id="1" ts="2026-10-26T00:00:00.000Z">\n不对，还是报错\n</channel>', 'channel')
     const p = rows(w, 'prompt').at(-1)!
-    expect(p).toMatchObject({ origin: 'channel', effort: 'xhigh', followUp: { yes: true } })
+    expect(p).toMatchObject({ origin: 'channel', effort: 'xhigh', followUp: { continues: 0.9 } })
     expect(latest(w.asks.at(-1)!.input)).toBe('不对，还是报错')
   })
 })
@@ -970,7 +884,7 @@ describe('exploration', () => {
 })
 
 describe('JEV_MAIN_EFFORT', () => {
-  test('the claude-telegram Router: the main loop runs at the fixed level without Jev; a fault does not raise it; subagents are routed; /effort still wins', async ($, on) => {
+  test('the claude-telegram Router: the main loop runs at the fixed level without Jev; a later prompt does not raise it; subagents are routed; /effort still wins', async ($, on) => {
     const w = world(on, { processEnv: { JEV_MAIN_EFFORT: 'low' }, agentRows: { a1: [{ role: 'user', text: 'Investigate why the parser crashes' }] } })
     await submit($, 'fix the crash in parser.ts')
     await step($, 0, 'low')
@@ -1187,11 +1101,11 @@ describe('subagents', () => {
 
 describe('Jev context', () => {
   test('a real conversation reaches Jev as messages, newest last, with the task and follow-up questions in one request', async ($, on) => {
-    const w = world(on, { store: { 'session:sess-1': { max: 'high', last: 'high', followUp: null, at: 1, prompt: 7 } } })
+    const w = world(on, { store: { 'session:sess-1': { max: 'high', last: 'high', at: 1, prompt: 7 } } })
     w.messages = mainBeforeChannel.api
     await submitAs($, '<channel source="chkchan" chat_id="900" message_id="501" user="chkuser" user_id="11" reply_to_message_id="499">\nCHK-CHANNEL-BODY-1: reply with the single word cherry.\n</channel>', 'channel')
     expect(w.asks).toHaveLength(1)
-    expect(w.asks[0]!.questions).toEqual(['task_type', 'deep', 'dissatisfied', 'continues'])
+    expect(w.asks[0]!.questions).toEqual(['task_type', 'deep', 'continues'])
     expect(w.asks[0]!.input).toEqual([...jevDialogue(mainBeforeChannel.api), { role: 'user', content: 'CHK-CHANNEL-BODY-1: reply with the single word cherry.' }])
     expect(w.asks[0]!.input.at(-2)).toEqual({ role: 'assistant', content: mainBeforeChannel.answer })
   })
@@ -1209,7 +1123,7 @@ describe('Jev context', () => {
   }
 
   test('a note another plugin appended never reaches Jev; the prompt beside it does', { plugins: [noteWriter] }, async ($, on) => {
-    const w = world(on, { store: { 'session:sess-1': { max: 'high', last: 'high', followUp: null, at: 1, prompt: 7 } } })
+    const w = world(on, { store: { 'session:sess-1': { max: 'high', last: 'high', at: 1, prompt: 7 } } })
     const appended = mock.session(on)
     const note = 'RECHECK-PLUGIN-APPENDED-NOTE xyz'
     await $.tool.call({ tool: 'AppendNote', text: note } as any)
@@ -1237,7 +1151,7 @@ describe('Jev context', () => {
   })
 
   test('the first prompt of a session and a prompt after no agent reply ask only the task questions', async ($, on) => {
-    const w = world(on, { store: { 'session:sess-1': { max: 'high', last: 'high', followUp: null, at: 1 } } })
+    const w = world(on, { store: { 'session:sess-1': { max: 'high', last: 'high', at: 1 } } })
     await submit($, 'fix the crash in parser.ts')
     expect(w.asks[0]!.questions).toEqual(['task_type', 'deep'])
   })
@@ -1333,16 +1247,15 @@ describe('outcome rows', () => {
     expect(rows(w, 'outcome')).toEqual([{
       at: 1_000, session: 'sess-1', agent: 'main', event: 'outcome', turnId: 'turn-1', prompt: 1, model: OPUS, effort: 'high', trail: ['high'],
       reason: 'answer', durationMs: 42_000, jevWaitMs: 0, outputTokens: 900, inputTokens: 10, cacheReadTokens: 5_000, cacheCreationTokens: 300,
-      checks: { run: 2, passed: 1, failed: 1 }, raisesPassed: 0, carry: 0, unfinished: false, policy: 'policy.v18',
+      checks: { run: 2, passed: 1, failed: 1 }, raisesPassed: 0, carry: 0, unfinished: false, policy: 'policy.v19',
     }])
   })
 })
 
 describe('task continuation', () => {
-  // Jev's follow-up answers: the fault question says no; the same-task question says `continues`.
   const reads = (continues: number) => (q: string[], input: JevInput) =>
-    q.includes('continues') ? { ...stubJev(q, input), dissatisfied: { noul: 0.1 }, continues: { noul: continues } } : stubJev(q, input)
-  const record = (taskMax: string) => ({ 'session:sess-1': { max: 'high', last: 'high', followUp: null, at: 1, prompt: 3, carry: false, unfinished: false, pinned: false, taskMax } })
+    q.includes('continues') ? { ...stubJev(q, input), continues: { noul: continues } } : stubJev(q, input)
+  const record = (taskMax: string) => ({ 'session:sess-1': { max: 'high', last: 'high', at: 1, prompt: 3, carry: false, unfinished: false, pinned: false, taskMax } })
   const turn = (w: World) => {
     w.messages = [
       { role: 'user', content: 'fix the crash in parser.ts' },
@@ -1357,9 +1270,9 @@ describe('task continuation', () => {
     await step($, 0)
     expect(sent(w)).toEqual(['xhigh'])
     const prompt = rows(w, 'prompt').at(-1)!
-    expect(prompt.followUp).toMatchObject({ continues: 0.9, yes: false })
+    expect(prompt.followUp).toMatchObject({ continues: 0.9 })
     expect(prompt.reasons).toContain('same task (0.90) → stays at xhigh')
-    expect(w.asks[0]!.questions).toEqual(['task_type', 'deep', 'dissatisfied', 'continues'])
+    expect(w.asks[0]!.questions).toEqual(['task_type', 'deep', 'continues'])
     // The next message on the same task still holds it.
     await submit($, '那第四个呢')
     await step($, 0)

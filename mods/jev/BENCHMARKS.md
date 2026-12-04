@@ -1,6 +1,6 @@
 # GPT-6 / 6.2 Astra、GPT-6.1 / 6.2 Sol、Fable / Mythos 5.2 与 Gemini 4 Argon、Carbon、Neon、Hydrogen 的推理强度策略
 
-`policy.v18` 为这几个模型使用各自的任务表，支持原始模型名称及 Magpie 的 `codex/gpt-6-astra`、`codex/gpt-6.2-astra`、`codex/gpt-6.1-sol`、`codex/gpt-6.2-sol`、`claude/claude-mythos-5-2`、`hakimi/gemini-4-argon`、`hakimi/gemini-4-carbon`、`hakimi/gemini-4-neon`、`hakimi/gemini-4-hydrogen` 等标识（`antigravity/` 前缀与 `[1m]` 后缀同样识别）。每条用户消息判断一次，同一轮的所有模型请求保持该档位。Fable 5.2 与 Mythos 5.2 是同一个模型，只是安全限制不同，共用一张表；JEV 只为 Mythos 会话设置强度，Fable 会话保持原样。
+`policy.v19` 为这几个模型使用各自的任务表，支持原始模型名称及 Magpie 的 `codex/gpt-6-astra`、`codex/gpt-6.2-astra`、`codex/gpt-6.1-sol`、`codex/gpt-6.2-sol`、`claude/claude-mythos-5-2`、`hakimi/gemini-4-argon`、`hakimi/gemini-4-carbon`、`hakimi/gemini-4-neon`、`hakimi/gemini-4-hydrogen` 等标识（`antigravity/` 前缀与 `[1m]` 后缀同样识别）。每条用户消息判断一次，同一轮的所有模型请求保持该档位。Fable 5.2 与 Mythos 5.2 是同一个模型，只是安全限制不同，共用一张表；JEV 只为 Mythos 会话设置强度，Fable 会话保持原样。
 
 ## GPT-6 Astra 与 GPT-6.1 Sol：公开测量
 

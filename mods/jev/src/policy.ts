@@ -1,18 +1,18 @@
-import { clampEffort, fromRank, maxEffort, minEffort, rank, shift, type Effort } from './effort';
+import { clampEffort, fromRank, rank, shift, type Effort } from './effort';
 import { geminiModelScale, openAIModelScale, type GeminiModelScale, type OpenAIModelScale } from './model';
 import type { TaskType } from './questions';
-import type { FollowUpRecord, TaskProfile } from './types';
+import type { TaskProfile } from './types';
 
 /**
  * Pure mapping from evidence and Jev signals to an effort level
- * (policy.v18, 2026-11-19).
+ * (policy.v19, 2026-12-04).
  *
  * The start comes from the task kind, read from a table per model: a level
  * name is not the same amount of thinking on every model, and Opus 5.5
  * (default medium) and Mythos 5.1 / earlier Opus (default high) have their
  * own published per-level results. The tables follow Anthropic's cost
  * guidance, start low and raise on failure, where a failure shows itself (a
- * check fails, the person says it is wrong); work whose mistakes look like
+ * check fails); work whose mistakes look like
  * right answers (explanations, prose, research) starts a step higher, since
  * nothing would raise it. A kind that needs something worked out (deep)
  * starts at its own deeper level. Sources and numbers:
@@ -32,15 +32,14 @@ export interface Bounds {
 }
 
 /** Version of this policy, recorded on every decision for provenance. */
-export const POLICY_VERSION = 'policy.v18';
+export const POLICY_VERSION = 'policy.v19';
 
 /**
  * Rules an A/B run can switch off to measure them:
- * r1 = deep raises a task one level (at least high), dissat = the follow-up
- * fault signal runs in shadow (asked and recorded, never acted on). Set once at startup from
+ * r1 = deep raises a task to its deeper start level. Set once at startup from
  * JEV_OPUS_ABLATE; every decision records them via policyVersion().
  */
-export const ABLATABLE = ['r1', 'dissat'] as const;
+export const ABLATABLE = ['r1'] as const;
 export type Ablation = (typeof ABLATABLE)[number];
 let ablated = new Set<Ablation>();
 
@@ -52,7 +51,7 @@ export function getAblations(): Ablation[] {
   return ABLATABLE.filter((x) => ablated.has(x));
 }
 
-/** POLICY_VERSION plus any switched-off rules, e.g. "policy.v11-ablate:r1,dissat". */
+/** POLICY_VERSION plus any switched-off rules, e.g. "policy.v19-ablate:r1". */
 export function policyVersion(): string {
   const off = getAblations();
   return off.length ? `${POLICY_VERSION}-ablate:${off.join(',')}` : POLICY_VERSION;
@@ -62,8 +61,6 @@ export function policyVersion(): string {
 export function normalizeBounds(b: Bounds): Bounds {
   return rank(b.min) <= rank(b.max) ? b : { min: b.max, max: b.min };
 }
-
-const XHIGH = 3, MAX = 4;
 
 export interface TypePrefs {
   floor: Effort;
@@ -340,93 +337,4 @@ export function exploreStart(from: Effort, bounds: Bounds, p: number, roll: numb
   const lo = Math.max(rank(EXPLORE_RANGE.min), rank(nb.min));
   const hi = Math.min(rank(EXPLORE_RANGE.max), rank(nb.max));
   return to !== from && rank(to) >= lo && rank(to) <= hi ? to : null;
-}
-
-/**
- * Probability at or above which a new message counts as faulting the previous
- * turn. The CLI sets it from JEV_OPUS_DISSAT_YES; library callers and tests keep
- * DISSAT_DEFAULT, which no probability reaches, so the signal never fires.
- */
-export const DISSAT_DEFAULT = 1.01;
-let dissatThreshold = DISSAT_DEFAULT;
-
-export function setDissatThreshold(v: number): void {
-  dissatThreshold = Number.isFinite(v) && v >= 0 && v <= 1 ? v : DISSAT_DEFAULT;
-}
-
-export function getDissatThreshold(): number {
-  return dissatThreshold;
-}
-
-/** The previous prompt's outcome, read from the journal of the current branch. */
-export interface FollowUpHistory {
-  /** highest effort used on the previous prompt */
-  prevMax: Effort;
-  /** the previous prompt was itself judged as faulting the turn before it */
-  prevDissatisfied: boolean;
-  prevStreak: number;
-  prevHiLosses: number;
-}
-
-export interface FollowUpInput extends FollowUpHistory {
-  /** Jev's fault probability; null when the evaluator failed or answered invalidly */
-  p: number | null;
-  /** the task level taskEffort chose */
-  base: Effort;
-  bounds: Bounds;
-  shadow: boolean;
-  /** JEV_OPUS_DISSAT_ADVISOR allows the advisor note */
-  advisorOption: boolean;
-  /** the request offers a callable advisor tool */
-  advisorAvailable: boolean;
-}
-
-/**
- * Start level for a prompt that says the previous turn got something wrong:
- * one level above the highest effort the previous prompt used, never more.
- * `max` follows the step rule: only after the top level (xhigh, or bounds.max
- * when lower) has been faulted on two prompts in a row. Once the previous
- * prompt already ran at max, or the top level lost twice, only a second opinion
- * is left: the advisor note.
- */
-export function followUpEffort(i: FollowUpInput): { effort: Effort; reasons: string[]; followUp: Omit<FollowUpRecord, 'latencyMs' | 'error'> } {
-  const threshold = dissatThreshold;
-  const shadow = i.shadow || ablated.has('dissat');
-  const yes = i.p !== null && i.p >= threshold;
-  const nb = normalizeBounds(i.bounds);
-  const hi = Math.min(XHIGH, rank(nb.max));
-  const prev = rank(i.prevMax);
-  const hiLosses = yes && prev >= hi ? (i.prevDissatisfied ? i.prevHiLosses : 0) + 1 : 0;
-  const streak = yes ? (i.prevDissatisfied ? i.prevStreak + 1 : 1) : 0;
-  const advisor = yes && !shadow && i.advisorOption && i.advisorAvailable && (i.prevMax === 'max' || hiLosses >= 2);
-
-  const reasons: string[] = [];
-  let effort = i.base;
-  let raisedTo: Effort | undefined;
-  if (yes) {
-    let r = prev + 1;
-    const gated = r === MAX && hiLosses < 2;
-    if (gated) r = XHIGH;
-    const target = clampEffort(fromRank(Math.max(rank(i.base), r)), nb.min, nb.max);
-    const said = `your last message says the agent got it wrong (${i.p!.toFixed(2)})`;
-    if (shadow) {
-      reasons.push(`shadow: ${said}, not acted on`);
-    } else {
-      effort = target;
-      if (rank(effort) > rank(i.base)) raisedTo = effort;
-      if (gated && effort === 'xhigh') reasons.push(`${said} → stays xhigh: max only after xhigh fails twice`);
-      else if (raisedTo && prev < MAX && effort === fromRank(prev + 1)) reasons.push(`${said} → ${effort} (one above ${i.prevMax})`);
-      else reasons.push(`${said} → ${effort}${raisedTo ? '' : ' (task level)'}`);
-      if (rank(fromRank(Math.max(rank(i.base), r))) > rank(effort)) reasons.push(`bounded to ${effort}`);
-      if (advisor) reasons.push('advisor nudge');
-    }
-  }
-  return {
-    effort,
-    reasons,
-    followUp: {
-      ...(i.p !== null ? { p: i.p } : {}), threshold, yes, prevMax: i.prevMax, streak, hiLosses,
-      ...(raisedTo ? { raisedTo } : {}), advisor, shadow,
-    },
-  };
 }
