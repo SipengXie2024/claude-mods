@@ -180,6 +180,8 @@ function world(on: On, o: Opts = {}): World {
 
 const OPUS = 'claude-opus-5-5'
 const MYTHOS = 'claude-mythos-5-1'
+const FABLE = 'claude-fable-5-2'
+const SONNET = 'claude-sonnet-5-5'
 
 async function step($: any, index: number, effort: unknown = 'xhigh', extra: Record<string, unknown> = {}): Promise<void> {
   const s = $.turn.step({ turnId: 'turn-1', index, model: OPUS, effort, messageCount: 3 + index, ...extra })
@@ -380,13 +382,31 @@ describe('task routing', () => {
     expect(sent(w)).toEqual(['xhigh', 3])
   })
 
-  test('a Fable session: the prompt is not routed either, so Jev is never asked', async ($, on) => {
-    const w = world(on, { model: 'claude-fable-5-1' })
+  test('a Sonnet session: the prompt is not routed either, so Jev is never asked', async ($, on) => {
+    const w = world(on, { model: SONNET })
     await submit($, 'fix the crash in parser.ts')
-    await step($, 0, 'high', { model: 'claude-fable-5-1' })
+    await step($, 0, 'high', { model: SONNET })
     expect(w.asks.length).toBe(0)
     expect(journal(w)).toEqual([])
     expect(sent(w)).toEqual(['high'])
+  })
+
+  test('Fable 5.2 follows the Fable / Mythos 5.2 table: code starts at medium', async ($, on) => {
+    const w = world(on, { model: FABLE, env: `JEV_API_KEY_FILE=${KEY_FILE}\nJEV_OPUS_EXPLORE=0` })
+    await submit($, 'fix the crash in parser.ts')
+    await step($, 0, 'xhigh', { model: FABLE })
+    expect(w.asks.length).toBe(1)
+    expect(journal(w)[0]).toMatchObject({ model: FABLE, effort: 'medium' })
+    expect(sent(w)).toEqual(['medium'])
+    expect(await bandText($)).toBe('Fable 5.2 · ◆ Jev · MEDIUM · code')
+  })
+
+  test('Fable 5.1 and the alias fable follow the table that defaults to high', async ($, on) => {
+    const w = world(on, { model: 'claude-fable-5-1' })
+    await submit($, 'fix the crash in parser.ts')
+    await step($, 0, 'low', { model: 'claude-fable-5-1' })
+    await step($, 1, 'low', { model: 'fable[1m]' })
+    expect(sent(w)).toEqual(['high', 'high'])
   })
 
   test('a jev/ model is left to the jev-opus gateway', async ($, on) => {
@@ -995,27 +1015,27 @@ describe('prompt effort tag', () => {
     expect(journal(w).at(-1)!.promptBounds).toBeUndefined()
   })
 
-  test('B5: under a Fable main loop an Opus subagent still inherits the main prompt\'s tag', async ($, on) => {
-    const w = world(on, { model: 'claude-fable-5-1', agentRows: { a1: [{ role: 'user', text: 'review parser.ts' }] } })
+  test('B5: under a Sonnet main loop an Opus subagent still inherits the main prompt\'s tag', async ($, on) => {
+    const w = world(on, { model: SONNET, agentRows: { a1: [{ role: 'user', text: 'review parser.ts' }] } })
     await submit($, '[effort max] review the parser with a subagent')
-    await step($, 0, 'high', { model: 'claude-fable-5-1' })
+    await step($, 0, 'high', { model: SONNET })
     await step($, 0, 'high', { agentId: 'a1', turnId: 'sub-1' })
     expect(rows(w, 'step').at(-1)).toMatchObject({ agent: 'a1', effort: 'max', promptBounds: 'max', promptBoundsInherited: true })
   })
 
-  test('B5: after /model fable, a later untagged prompt\'s Opus subagent no longer runs inside the old tag', async ($, on) => {
+  test('B5: after /model sonnet, a later untagged prompt\'s Opus subagent no longer runs inside the old tag', async ($, on) => {
     const o: any = { model: OPUS, agentRows: { a2: [{ role: 'user', text: 'summarize notes.md' }] } }
     const w = world(on, o)
     await submit($, '[effort max] dig into the race')
     await step($, 0)
     await complete($)
-    o.model = 'claude-fable-5-1'
+    o.model = SONNET
     await $.classic.PostModelSwitch({
-      from_model: OPUS, to_model: 'claude-fable-5-1', requested_model: 'fable', source: 'command',
+      from_model: OPUS, to_model: SONNET, requested_model: 'sonnet', source: 'command',
       context_tokens: 0, prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 0, pricing: 'catalog',
     })
     await submit($, 'now summarize the notes with a subagent')
-    await step($, 0, 'high', { model: 'claude-fable-5-1', turnId: 'turn-2' })
+    await step($, 0, 'high', { model: SONNET, turnId: 'turn-2' })
     await step($, 0, 'high', { agentId: 'a2', turnId: 'sub-2' })
     const r = rows(w, 'step').at(-1)!
     expect(r.promptBounds).toBeUndefined()
@@ -1192,14 +1212,14 @@ describe('band above the prompt', () => {
     expect(await bandText($, { agentId: 'agent-7' })).toBe('Opus 5.5 · ◆ Jev · HIGH · code')
   })
 
-  test('a Fable main loop and a Haiku subagent: the model alone, since Jev decides nothing for them', async ($, on) => {
-    const w = world(on, { model: 'claude-fable-5-1', agentRows: BRIEF })
+  test('a Sonnet main loop and a Haiku subagent: the model alone, since Jev decides nothing for them', async ($, on) => {
+    const w = world(on, { model: SONNET, agentRows: BRIEF })
     await submit($, 'fix the crash in parser.ts')
-    await step($, 0, 'high', { model: 'claude-fable-5-1' })
+    await step($, 0, 'high', { model: SONNET })
     await step($, 0, 'xhigh', { agentId: 'agent-7' })
     await step($, 0, 'high', { agentId: 'agent-8', model: 'claude-haiku-4-5-20251001' })
     await complete($, 'agent-8')
-    expect(await bandText($)).toBe('Fable 5.1')
+    expect(await bandText($)).toBe('Sonnet 5.5')
     expect(await bandText($, { agentId: 'agent-7' })).toBe('Opus 5.5 · ◆ Jev · HIGH · code')
     expect(await bandText($, { agentId: 'agent-8' })).toBe('Haiku 4.5 · done')
     expect(w.asks.every((a) => !a.input.some((m) => m.content.includes('fix the crash')))).toBe(true)

@@ -703,3 +703,9 @@ Probe hooks in the same session (/tmp/mt-e2e-qg8n), a second `claude-magpie` ses
 - **原因**：`$.model.fork` 把主线程上一次请求原样重发并追加一条提示。该请求末尾的工具结果，桥接的进程已经收过并继续往下走了，Magpie 于是为旁路请求从会话副本分叉出一个新进程（`claude_subscription.go:1182`）。副本末尾依次是：被标成 `[Tool call interrupted …]` 的调用、一条合成的 `No response requested.`、以文字贴入的真实结果。旁观者把这些当成主对话的事故来报告。把检查挪到这一步的回答结束之后发出，结果相同（已试，未保留）。
 - **修法**：`mods/magpie-heads-up/src/protocol.ts` 的 `SIDE_REQUEST_FRAME` 加一条说明，逐项写明副本末尾的三个标记是重建副本留下的、主对话正常收到了结果并仍在继续。只说“调用可能显示为中断”的写法无效（1 次真实会话仍然误报）；写明三个标记和“回合看似停在那里”之后，2 次真实会话共 4 次检查都回答 `learn: none`。
 - **仍然存在的代价**：桥接下每次检查多启动一个 Claude Code 进程；05:43:57 那次旁路请求的 `cache_read` 为 336766，缓存命中。
+
+## Decision: Jev routes the Fable series (2026-12-09)
+
+- The user's choice: Fable sessions get their effort from Jev like Opus and Mythos. `isRoutedModel` (`mods/jev/src/model.ts`) now accepts any model named `fable` (IDs and the `fable` alias). Fable 5.2 follows the `fable-5.2` table it shares with Mythos 5.2 (policy.v17); Fable 5.1 and the bare alias follow the table that defaults to high.
+- Before the change no Fable row existed in the journal: the `fable-5.2` table was reachable only through `claude-mythos-5-2`.
+- Live check (command in `mods/jev/.claude/skills/verify/SKILL.md`, step 4): `claude -p --model claude-fable-5-2`, prompt "Run the Bash command: echo hello…" → journal `step claude-fable-5-2 sessionEffort medium effort low source jev ['operate → low']`.

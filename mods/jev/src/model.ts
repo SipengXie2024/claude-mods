@@ -45,7 +45,7 @@ const LEVEL_IN_NAME = /-(?:minimal|low|medium|high|xhigh|max)(?:\[1m\])?$/i
  * （2026-12-01 实测：6 小时 300 次，命中 2.5%）。
  */
 export function isRoutedModel(model: string): boolean {
-  return !/^jev\//i.test(model) && !LEVEL_IN_NAME.test(model) && (/opus|mythos/i.test(model) || geminiModelScale(model) !== null)
+  return !/^jev\//i.test(model) && !LEVEL_IN_NAME.test(model) && (/opus|mythos|fable/i.test(model) || geminiModelScale(model) !== null)
 }
 
 /**

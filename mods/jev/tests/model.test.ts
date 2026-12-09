@@ -29,12 +29,12 @@ test('GPT-6.2 Astra 和 GPT-6.2 Sol 有各自的策略表，但不接入判断',
 });
 
 test('模型识别遵守版本范围与网关边界', () => {
-  for (const model of ['codex/gpt-6-sol', 'codex/gpt-5.6-sol', 'codex/gpt-6.1-terra', 'codex/gpt-6-luna', 'gpt-6-astra-preview', 'claude/claude-fable-5-1']) {
+  for (const model of ['codex/gpt-6-sol', 'codex/gpt-5.6-sol', 'codex/gpt-6.1-terra', 'codex/gpt-6-luna', 'gpt-6-astra-preview', 'claude/claude-sonnet-5-5']) {
     assert.equal(openAIModelScale(model), null, model);
     assert.equal(isRoutedModel(model), false, model);
   }
   for (const model of ['jev/gpt-6-astra', 'jev/gpt-6.1-sol', 'jev/claude-opus-5-5']) assert.equal(isRoutedModel(model), false, model);
-  for (const model of ['claude/claude-opus-5-5', 'claude-mythos-5-1']) assert.equal(isRoutedModel(model), true, model);
+  for (const model of ['claude/claude-opus-5-5', 'claude-mythos-5-1', 'claude/claude-fable-5-1', 'claude-fable-5-2[1m]', 'fable']) assert.equal(isRoutedModel(model), true, model);
 });
 
 test('modelLabel: a Claude id names its family and version', () => {

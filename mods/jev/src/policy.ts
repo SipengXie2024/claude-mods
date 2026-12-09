@@ -21,7 +21,7 @@ import type { TaskProfile } from './types';
  * context, and the person's own labels put most of them at high or above.
  * Every task starts at or above its kind's floor; bounds apply after that.
  * The level is decided once per prompt and holds for every request of its
- * turn, on Opus and Mythos alike. A check that fails again after the model
+ * turn, on every routed model. A check that fails again after the model
  * changed code and still fails when the turn ends starts the next prompt
  * that continues the work one level up.
  */
