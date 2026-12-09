@@ -669,3 +669,37 @@ Probe hooks in the same session (/tmp/mt-e2e-qg8n), a second `claude-magpie` ses
 - **现象**：Code Mode 调用行的 `summary` 经常是代码第一行。`hooks/register.ts` 的 `ui.render` 钩子在调用带 `description` 时显示它，没带就用 `summarizeCodeForUi` 取第一行非注释代码（截到 80 个字符）。
 - **原因（实测）**：schema 里 `description` 原是可选参数，Code Mode 的系统提示也没要求填。用 `/tmp/cm_desc.py` 统计 `~/.claude/projects/**/*.jsonl` 最近 10 天的 4808 次 `mcp__magpie-code-mode__code` 调用，1027 次没填（21%）：`claude/claude-opus-5-5` 1140 次里 578 次没填（51%），`codex/gpt-6.2-astra` 1438 次里 366 次，`hakimi/gemini-4-neon` 1014 次里 9 次。
 - **决定（用户 12-03）**：`description` 放进 `required`，参数说明要求写 5 到 10 个词、说明脚本用途的短语。`summarizeCodeForUi` 留作模型仍然不填时的显示。实测 `claude-magpie -p --model claude/claude-opus-5-5` 修测试的任务 2 次调用都填了；tmux 交互会话里调用行显示 `summary: "Inspect words.txt size and contents"`。
+
+## 2026-12-09 — 按 "Unhobbling agent harnesses" 梳理 harness：problem-report、不加时钟、heads-up 保留
+
+依据：https://claude.dev/blog/unhobbling-agent-harnesses/ （2026-12-08）与 claude-api skill 的 `shared/harness-audit.md`（148 至 160 行）。
+
+- **新增 `mods/problem-report`（决定，用户 12-09 同意）**：无人值守的 agent 原来没有上报任务或环境故障的途径，`tg-router` 的 worker 只有 `HANDBACK`。指南要求：一个工具；说明里要求写出什么坏了、不写密钥值和文件内容；报告送到人会看的地方并合并重复；每次返回同一句确认。实现为独立的 mod：宿主对 mod 自己派生的子代理跳过该 mod 的 `tool.call` 钩子（`mods/tg-router/hooks/register.ts` 顶部注释，Claude Code 2.1.316 实测），`tg-router` 登记的工具由它的 worker 调用时没有钩子来回答。报告逐行追加到 `~/.config/problem-report/reports.jsonl`，`/problems` 按 category 与 subject 合并计数。验证命令见 `mods/problem-report/.claude/skills/verify/SKILL.md`。
+- **`$.ui.toast` 的限制（实测，Claude Code 2.1.340，`claude plugin test` 的引擎报告）**：`key` 只能与 `place: "bar"` 一起用，并且只能是 1 到 64 个字母、数字、`_` 或 `-`；不满足时这条通知被丢弃，钩子本身不报错。
+- **不给模型加已用时间的时钟（否决）**：指南只在三个条件同时成立时建议加：仓库或请求写明了耗时目标、运行很长、模型看不到已用时间。这个仓库没有写明的耗时目标；指南同时提醒，有时间压力时模型会少做搜索和验证。
+- **`magpie-heads-up` 保留（决定）**：文章批评的是在循环里逐次调用审查、结果用来左右主 agent 的评审者（每单成本约 +89%）。旁观者每 6 个 `turn.step` 运行一次，复用主线程的提示词缓存（11-26 条实测 97.4% 命中），结果只显示给人，用户按 `2` 才进入对话，被忽略后按指数退避。它的提示词里的 `IMPORTANT CONTEXT` 与 `CRITICAL CONSTRAINTS` 两个标题改成了 `Context` 与 `Constraints`。
+- **指令文件的扫描结果**：在 `~/.codex/AGENTS.md`、`~/.claude/CLAUDE.md`、`~/.claude/output-styles/plain.md`、`mods/mode/prompts/academic.md` 里搜索验证仪式与流程补丁（`rg -n -i "double.check|re-?read|re-?check|step by step|think (out loud|through|carefully|hard)|be (extra )?careful|make sure|however many|before ending|check the last|IMPORTANT|CRITICAL|MUST"`），属于文章所指模式的只有 `AGENTS.md` 两处："however many extra tool calls and tokens that takes"（没有刻度的投入信号，已删除）与 "Before ending a turn, check the last paragraph"（收尾仪式，改写成对停止方式的陈述）。
+
+## 2026-12-09 — 根因：claude-magpie 会话里工具调用“被中断”、结果被贴成用户文字（Magpie 的 Claude 桥接）
+
+- **现象**：`claude-magpie` 会话（模型 `claude/claude-fable-5-2`）03:20 到 03:41 之间 16 次工具调用收到 `[Tool call interrupted: the session ended before this call's result was recorded …]`，随后的用户回合里出现 `[tool result id=…] … [end of tool result]` 与 “The previous response failed to produce a valid tool call. Please retry the tool call now.”。贴进来的内容是真实的工具结果。
+- **结构（实测）**：Magpie 用一个真实的 Claude Code 进程充当这个模型（`magpie claude-tui-helper claude -p --input-format stream-json … --mcp-config {magpie: claude-mcp-helper}`，网关日志称 interactive mode）。会话自己的工具在那个进程里是 `mcp__magpie__*` 的 MCP 工具。每次中断对应一个新分叉的外层会话文件（`~/.claude/projects/-home-ubuntu-sipeng-claude-mods/` 下 21 个文件一条链，每个比前一个多一次 `toolDenialKind: "interrupted"`）。
+- **日志证据**：`journalctl --user --since "2026-12-09 03:20" --until "2026-12-09 03:41" | rg "told by themselves"` 有 17 行 `claude: N calls told by themselves were not in the message written after them`，每行后面紧跟 `tool results no run waiting`、`tool results another request answered first go on in a branch of their run's session` 和一个新启动的 Claude Code pid。`~/.config/magpie/usage.jsonl` 里每次中断前的那个回答都没有 `rid`、`out` 为 0，下一个请求在约 500 ms 内返回并带着上一条消息的 `rid` 与输出 token 数（17 次），会话自己随即补发重试请求。
+- **代码位置**（`~/sipeng/magpie-native-advisor` 的 `internal/gateway/claude_subscription.go`，已装的二进制 `magpie 0.1.4663+…native-advisor.4` 含同一行日志文字）：4801 至 4866 行，Claude Code 在把消息写进会话记录之前先调用了客户端工具时（超过 `callFirst` = 500 ms），桥接把这次调用单独当作回答（`awaited[id]`），并假定之后写出的第一条消息就是含这次调用的那条（`lateID`）。5130 至 5138 行：`lateID` 只在读到另一条不同 ID 的消息时才改写；上一次调用留下的 `lateID` 还在、又有新的 `awaited` 时，新消息的第一行就走进 `lateID != "" && len(awaited) > 0` 分支，`awaited` 被清空，这条消息被当成一个新回答发给下一个请求。数据与此一致：每个新分叉的进程里第一次调用都成功（16/16），带正文的消息（thinking、text、tool_use 三行）0/15 次出问题。
+- **对工作的影响**：结果没有丢，只是换了送达方式；每次多一轮请求和一个新进程。03:48 之后的 11 个请求只出现 1 次 `no run waiting`。
+
+## 2026-12-09 — 修复：Magpie 桥接的 lateID 缺陷，换上带上游 #9441 的二进制
+
+- **上游已修**：yetone/magpie 提交 `5d76f15b8`（2026-12-08，#9441）。提交说明给出的触发条件：Claude Code 2.1.339 起只在调用结果回来之后才把消息写进会话记录，所以每次客户端工具调用都走“调用先于消息”的路径，`lateID` 留着上一回合的值。修法：只放弃上一条被略过的消息所欠的调用（`owed`），`end_turn` 的消息才放弃全部。
+- **本机做法**：`git worktree add -b fix/claude-late-message-after-result ~/sipeng/magpie-late-message d17abdb4f`（基于已部署的 native-advisor.4），`git cherry-pick 5d76f15b8` 无冲突，得到 `c3cd2d7ca`。分支只在本地，没有推送。
+- **测试**：`go test -tags nogui -run 'TestClaudeTUI(EveryMessageAfterItsResult|MessageOfCallsToldAlready)' ./internal/gateway/` 通过。`TestClaudeTUI` 整组在修复前后的分支上是同一批 23 项失败（每项都多数出一次 Claude Code 启动），与这次修改无关，原因没有查。
+- **编译与部署**：`CGO_ENABLED=0 go build -buildvcs=false -tags nogui -trimpath -ldflags="-s -w -X main.version=0.1.4663+mythos-fable-fix.picker.context.system-notice.compact-words.native-advisor.4.late-message" -o magpie .`（工作目录是 git worktree，不加 `-buildvcs=false` 会报 `error obtaining VCS status`；标签与原二进制一致，用 `go version -m` 核对）。原二进制备份为 `~/.local/bin/magpie.bak-0.1.4663-native-advisor.4`，05:38:27 UTC `systemctl --user restart magpie`。
+- **回退**：`mv ~/.local/bin/magpie.bak-0.1.4663-native-advisor.4 ~/.local/bin/magpie && systemctl --user restart magpie`。
+
+## 2026-12-09 — magpie-heads-up 在 Claude 桥接下：主对话不受影响，旁观者读到的副本带假的“中断”
+
+- **现象**：`claude/claude-fable-5-2` 会话里，旁观者的提醒说“第 N 次调用被标成中断，主流程只回了 No response requested 就结束了回合”，而主对话实际正常做完。
+- **实测**（tmux 里 `claude-magpie --model claude/claude-fable-5-2`，让它逐次调用 14 次 `date`）：主对话 14 次全部完成；每次自动检查（第 6、12 步）网关日志各有一行 `tool results another request answered first go on in a branch of their run's session, told from the results` 并新启动一个 Claude Code 进程。项目目录下的会话文件里，`toolDenialKind: "interrupted"` 只出现在含旁观者提示词的那个文件（分支进程），主对话的两个文件为 0。
+- **原因**：`$.model.fork` 把主线程上一次请求原样重发并追加一条提示。该请求末尾的工具结果，桥接的进程已经收过并继续往下走了，Magpie 于是为旁路请求从会话副本分叉出一个新进程（`claude_subscription.go:1182`）。副本末尾依次是：被标成 `[Tool call interrupted …]` 的调用、一条合成的 `No response requested.`、以文字贴入的真实结果。旁观者把这些当成主对话的事故来报告。把检查挪到这一步的回答结束之后发出，结果相同（已试，未保留）。
+- **修法**：`mods/magpie-heads-up/src/protocol.ts` 的 `SIDE_REQUEST_FRAME` 加一条说明，逐项写明副本末尾的三个标记是重建副本留下的、主对话正常收到了结果并仍在继续。只说“调用可能显示为中断”的写法无效（1 次真实会话仍然误报）；写明三个标记和“回合看似停在那里”之后，2 次真实会话共 4 次检查都回答 `learn: none`。
+- **仍然存在的代价**：桥接下每次检查多启动一个 Claude Code 进程；05:43:57 那次旁路请求的 `cache_read` 为 336766，缓存命中。
