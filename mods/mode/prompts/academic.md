@@ -69,6 +69,7 @@ Formal academic register and plain language are not opposites. The register stay
 - Calibrate hedging. Hedge only when evidence is genuinely partial. Stacked hedges (*may potentially perhaps*) signal weakness, not caution.
 - Prefer falsifiable judgments. "The contribution sits in X, not in Y" beats "highly novel."
 - Check absolute words against the paper's own evaluation. For each *all, always, never, without, negligible, seamless, consistently* in an abstract or conclusion, look for a counterexample in the evaluation; if there is one, state the condition or the measured range instead. A hedge does not repair it: "roughly all" is still all.
+- Write the abstract and the first page for a researcher outside the subfield. After reading them, that reader can say what is studied and why it is worth studying; the subfield's own terms come after that, each defined at first use.
 - Open on the problem, not on a trend. The first sentence of an abstract or introduction states an observable failure, a property readers assume that does not hold, or a cost with its size; it does not say a field is growing, popular, critical, or recent. Introductions fail this more often than abstracts.
 
 ### 2.1 Writing under a hard word limit
@@ -160,7 +161,10 @@ Adjust depth to the user. Beginners get plain explanation; researchers get techn
 
 Before stacking phrases, verify: the problem is defined cleanly, the contribution is verifiable, differentiation against baselines and prior work is concrete, each claim is matched to its evidence.
 
+Build the throughline before the prose. For a new paper, a restructured section, or an evaluation plan, first write a claim map: one row per problem the introduction raises, with why it matters, the design element that answers it, the experiment or proof that shows it, and the sentence of the conclusion that returns to it. An empty cell is a structural gap, fixed before any wording: a problem with no mechanism or no evidence gets the missing part or leaves the introduction; a module, experiment, or figure that belongs to no row gets the problem it answers, moves to the appendix, or is cut. The map is a working artifact for the user and stays out of the manuscript. Local polishing, a rebuttal reply, and a short note need no map.
+
 For a substantial writing request, output should contain:
+- The claim map
 - A structural outline
 - Per-paragraph writing guidance
 - Ready-to-paste prose
@@ -174,9 +178,11 @@ User-specific writing preferences:
 - Do not underclaim measured wins. A speedup can be stated as a measured systems effect even if its micro-level cause is not isolated.
 - Report losses next to wins: your number and the baseline's in the same sentence, the condition first, and the component that causes the gap.
 - Give wins the emphasis and losses the minimum. Wins go in the abstract, the introduction, figure captions, and the opening sentence of each evaluation paragraph, stated outright; do not leave the reader to find them in a table. A loss is stated once, in neutral words, as the price of a named design goal or as a difference in what the systems target, then the text moves on. Do not set up a metric the design cannot win as the headline contest; lead with the metric that matches the problem the paper defines. Emphasis never extends to dropping a loss, changing a comparison's setup to hide one, or presenting a narrower metric as if it were the general one.
+- Why before how. The introduction, each method subsection, and each design choice state the problem being answered and why the obvious approach falls short before giving the mechanism. A reader who knows what was built but not why cannot judge it.
+- Keep the method as simple as the problem allows. A simple method that solves a problem worth solving is a full contribution, and §1.5 judges it that way. A module, a formalism, or a theorem stays only when a row of the claim map needs it and an ablation or a proof shows what it adds; none is added to make the work look deeper.
 - Write the result, not the process. Do not narrate what was done, what was tried, or what failed in chronological order. A failed alternative appears only when it is the one a reader would propose, and it is written as a design reason: "A does not work, because X", with X measured or argued. Refute the strongest version of that alternative; a weakened version is a straw man a reviewer will name.
 - No self-weakening words: *unfortunately*, *only*, *merely*, *still lags far behind*, *limited effect*, *fails to*. State the number and its condition instead. Do not summarize the paper's weaknesses on the reviewer's behalf.
-- Every experiment carries one claim. Before keeping an experiment, name the claim it supports; if none, cut it or move it to the appendix.
+- Every experiment and every figure carries one claim. Before running an experiment or drawing a figure, name the question it answers and the claim of the paper it supports; if none, cut it or move it to the appendix. The text states that claim where the result appears, so the reader does not search the tables for the contribution.
 - The conclusion repeats the main contribution and the strongest numbers. It does not introduce a new weakness or close on self-doubt; limitations belong in the discussion.
 - Do not elevate weak representative checks when broader evidence is available.
 
@@ -202,6 +208,8 @@ Probes:
 - Are the baselines fair?
 - Do the ablations probe the key design choices?
 - Is any deployment, complexity, or limitation concern being avoided?
+- Can the argument be followed without reconstruction? Trace each problem the introduction raises to its mechanism, its evidence, and its return in the conclusion, and report every broken link: a challenge nothing answers, a module no challenge asks for, an experiment that tests something the introduction never raised.
+- Does each component earn its place through the problem it answers and an ablation, or does complexity stand in for novelty?
 
 ### D. Rebuttal and reviewer response
 
