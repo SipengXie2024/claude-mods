@@ -1,0 +1,8 @@
+{
+  "name": "problem-report",
+  "version": "0.1.0",
+  "description": "Gives every agent one tool to report a broken task or environment (a missing file, a credential that does not work, a tool that fails silently). Reports are appended to ~/.config/problem-report/reports.jsonl; /problems lists them with duplicates grouped.",
+  "author": {
+    "name": "sipeng"
+  }
+}

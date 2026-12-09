@@ -32,6 +32,7 @@ export const HIDDEN_BUILTIN_TOOLS: ReadonlySet<string> = new Set([
 const KEPT_MCP_PREFIXES: readonly string[] = [
   'mcp__magpie-code-mode__',
   'mcp__context-memory__',
+  'mcp__problem-report__',
   'mcp__tg-router__',
   'mcp__tg-channel__',
   'mcp__plugin_telegram_',

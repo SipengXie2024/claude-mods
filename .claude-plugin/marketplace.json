@@ -78,6 +78,11 @@
       "name": "magpie-code-mode",
       "source": "./mods/magpie-code-mode",
       "description": "Under claude-magpie only, port Claude Code's Code Mode (persistent JS REPL over built-in and MCP tools) with automatic hiding of fragmented file/shell/search/MCP tools."
+    },
+    {
+      "name": "problem-report",
+      "source": "./mods/problem-report",
+      "description": "One tool for any agent to report a broken task or environment; /problems lists the reports with duplicates grouped."
     }
   ]
 }
