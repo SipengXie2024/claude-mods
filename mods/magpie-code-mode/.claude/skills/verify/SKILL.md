@@ -79,3 +79,19 @@ cd /tmp && env -u CLAUDE_CODE_AUTO_COMPACT_WINDOW claude-magpie -p --model hakim
   "Make two calls of your code tool, one after the other. First: 1 + 1. Second, with timeoutMs 60000: const t0 = Date.now(); const raced = await Promise.race([sleep(60000), Promise.resolve('race-won')]); await sleep(15000); ({ raced, ms: Date.now() - t0 }). Reply with both outputs verbatim." < /dev/null
 # Expect the second output `{ raced: 'race-won', ms: 15002 }` or so; `<error>timeout</error>` means a host clock wait ran into the hook budget.
 ```
+
+9. Live check that images a script reads reach the model as images: a PNG, the page images of a PDF read with `pages`, and two PNGs read in parallel, labelled by path in call order. The model must answer each from the picture in one code call, without decoding pixels:
+```bash
+D=$(mktemp -d /tmp/cm-verify-img-XXXXXX)
+python3 -c "
+from PIL import Image, ImageDraw, ImageFont
+import sys; d=sys.argv[1]; f=ImageFont.load_default(size=48)
+def card(c, w, size=(500,200)):
+    im=Image.new('RGB',size,'white'); g=ImageDraw.Draw(im); g.rectangle([10,10,190,190],fill=c); g.text((210,70),w,fill='black',font=f); return im
+card('orange','LEMON 11').save(d+'/a.png'); card('purple','GRAPE 22').save(d+'/b.png')
+card('blue','MANGO 18').save(d+'/t.pdf',save_all=True,append_images=[card('green','PEAR 64')])" "$D"
+for M in 'auto/claude-opus-5-5[1m]' codex/gpt-6.2-sol; do
+  claude-magpie -p --model "$M" "In ONE code tool call, read $D/a.png and $D/b.png in parallel with Promise.all, and pages 1-2 of $D/t.pdf. For each image and page, say the square's color and the text. Do not decode or convert with code or shell commands; if you cannot see one, say NO IMAGE." < /dev/null
+done
+# Expect: a.png orange LEMON 11, b.png purple GRAPE 22, page 1 blue MANGO 18, page 2 green PEAR 64, and no NO IMAGE.
+```

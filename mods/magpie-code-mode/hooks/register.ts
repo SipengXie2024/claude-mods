@@ -76,8 +76,21 @@ interface Runtime {
   // /code-mode choice: false = resumed from before Code Mode existed (skip it),
   // true = Code Mode era session (follow the global default).
   sessionDecisions: Map<string, boolean>
+  /**
+   * Page images of a script's Read of PDF pages, by file and page range. They
+   * exist only inside the Read call, so the Read's own `tool.run` hook keeps them.
+   */
+  pdfPages: Map<string, unknown[][]>
 }
 
+/** An image a script's tool call returned, shown to the model after the code call's text. */
+interface ImageAttachment {
+  label: string
+  block: { type: 'image'; source: { type: 'base64'; media_type: string; data: string } }
+}
+
+// A `tool.run` answer's `content` holds up to 15 images.
+const MAX_ATTACHED_IMAGES = 15
 const STORE_KEY = 'state'
 const MAX_STORED_SESSIONS = 64
 // Below the hook's own 10 s budget, which a clock wait counts against.
@@ -407,6 +420,8 @@ async function runHostCalls(
   signal: AbortSignal,
   remainingMs: number,
   context: string[],
+  rt: Runtime,
+  images: ImageAttachment[],
 ): Promise<Array<{ id: number; value?: unknown; error?: string }>> {
   const cut = new AbortController()
   const stop = (): void => cut.abort()
@@ -415,12 +430,53 @@ async function runHostCalls(
   // The deadline timer ends with this round (or when the code call stops): that rejection is its cancellation.
   const deadline = $.clock.sleep(remainingMs, { signal: cut.signal }).then(stop, () => undefined)
   try {
-    return await Promise.all(calls.map(c => executeHostCall($, c, agentId, cut.signal, remainingMs, context)))
+    const results = await Promise.all(calls.map(c => executeHostCall($, c, agentId, cut.signal, remainingMs, context, rt)))
+    // Images follow the order the script made its calls in, whichever finished first.
+    return results.map(({ images: shown, ...r }) => {
+      if (shown) images.push(...shown)
+      return r
+    })
   } finally {
     signal.removeEventListener('abort', stop)
     cut.abort()
     await deadline
   }
+}
+
+/**
+ * Moves the image bytes out of a script's Read result into `images`: the code
+ * tool's answer carries them as image blocks after its text, and the script
+ * gets a note in their place. A whole PDF has no image to show.
+ */
+function takeImages(path: string, result: unknown, images: ImageAttachment[]): unknown {
+  if (typeof result !== 'object' || result === null) return result
+  const r = result as { type?: unknown; file?: Record<string, unknown>; pages?: unknown; firstPage?: unknown }
+  const file = r.file ?? {}
+  const attach = (data: string, mediaType: string, label: string): string => {
+    images.push({ label, block: { type: 'image', source: { type: 'base64', media_type: mediaType, data } } })
+    return `[image: shown to you after this code call's output as "${label}"]`
+  }
+  if (r.type === 'image' && typeof file['base64'] === 'string') {
+    const mediaType = typeof file['type'] === 'string' ? file['type'] : 'image/png'
+    return { ...r, file: { ...file, base64: attach(file['base64'], mediaType, path) } }
+  }
+  if (r.type === 'parts' && Array.isArray(r.pages)) {
+    const first = typeof r.firstPage === 'number' ? r.firstPage : 1
+    const pages = (r.pages as Array<Record<string, unknown>>).map((p, i) =>
+      typeof p['base64'] === 'string' && p['base64'] !== ''
+        ? { ...p, base64: attach(p['base64'], String(p['mediaType']), `${path}, page ${first + i}`) }
+        : p)
+    return { ...r, pages }
+  }
+  if (r.type === 'pdf' && typeof file['base64'] === 'string') {
+    return { ...r, file: { ...file, base64: "[PDF bytes not shown: call Read with pages: '1-5' (up to 20 pages) to see its pages as images]" } }
+  }
+  return result
+}
+
+/** Where a script's Read of PDF pages leaves its page images for `executeHostCall` to pick up. */
+function pdfPagesKey(input: Record<string, unknown>): string {
+  return `${String(input['file_path'])}\u0000${String(input['pages'] ?? '')}`
 }
 
 async function executeHostCall(
@@ -430,7 +486,8 @@ async function executeHostCall(
   signal: AbortSignal,
   remainingMs: number,
   context: string[],
-): Promise<{ id: number; value?: unknown; error?: string }> {
+  rt: Runtime,
+): Promise<{ id: number; value?: unknown; error?: string; images?: ImageAttachment[] }> {
   if (signal.aborted) {
     return { id: call.id, error: 'Not run: the script reached its timeout or the code call was stopped.' }
   }
@@ -494,13 +551,23 @@ async function executeHostCall(
         { signal },
       )) as Record<string, unknown>
       if (Array.isArray(out['context'])) context.push(...(out['context'] as string[]))
+      const images: ImageAttachment[] = []
+      let result = out['result']
+      if (toolName === 'Read') {
+        const key = pdfPagesKey(input)
+        const pages = rt.pdfPages.get(key)?.shift()
+        if (rt.pdfPages.get(key)?.length === 0) rt.pdfPages.delete(key)
+        if (pages !== undefined && typeof result === 'object' && result !== null) result = { ...result, pages }
+        result = takeImages(String(input['file_path']), result, images)
+      }
       return {
         id: call.id,
+        images,
         value: {
           ...(out['deny'] !== undefined ? { deny: out['deny'] } : {}),
           ...(out['isError'] === true ? { isError: true } : {}),
           ...(out['text'] !== undefined ? { text: out['text'] } : {}),
-          ...(out['result'] !== undefined ? { result: out['result'] } : {}),
+          ...(result !== undefined ? { result } : {}),
         },
       }
     }
@@ -521,7 +588,7 @@ async function runCodeCall(
   timeoutMs: number,
   agentId: string | undefined,
   signal: AbortSignal,
-): Promise<{ output: string; context: string[] }> {
+): Promise<{ output: string; context: string[]; images: ImageAttachment[] }> {
   const sid = await $.session.id()
   const loopId = agentId ?? 'main'
   const cwd = await $.session.cwd()
@@ -538,15 +605,27 @@ async function runCodeCall(
   signal.addEventListener('abort', abort)
   try {
     const context: string[] = []
+    const images: ImageAttachment[] = []
     let step = await stepWorker($, rt, worker, '/eval', { loopId, execId, code, timeoutMs, cwd, toolNames }, signal)
     while (step.status !== 'done') {
       const calls = step.status === 'need_tools' && Array.isArray(step.calls) ? step.calls : []
       const results = calls.length > 0
-        ? await runHostCalls($, calls, agentId, signal, step.remainingMs ?? 0, context)
+        ? await runHostCalls($, calls, agentId, signal, step.remainingMs ?? 0, context, rt, images)
         : []
       step = await stepWorker($, rt, worker, '/resume', { execId, results }, signal)
     }
-    return { output: `${freshNotice}${step.output ?? '<repl-output><result>undefined</result></repl-output>'}`, context }
+    const shown = images.slice(0, MAX_ATTACHED_IMAGES)
+    const left = images.slice(MAX_ATTACHED_IMAGES).map(img => img.label)
+    const list = shown.length > 0
+      ? `\n<images>\nThe images below, in this order:\n${shown.map((img, i) => `${i + 1}. ${img.label}`).join('\n')}${
+        left.length > 0 ? `\nNot shown (a code call shows at most ${MAX_ATTACHED_IMAGES} images; read these in another call): ${left.join('; ')}` : ''
+      }\n</images>`
+      : ''
+    return {
+      output: `${freshNotice}${step.output ?? '<repl-output><result>undefined</result></repl-output>'}${list}`,
+      context,
+      images: shown,
+    }
   } finally {
     signal.removeEventListener('abort', abort)
   }
@@ -569,6 +648,7 @@ export const register: Register = (on, options) => {
     supervisor: { running: false, jobs: [] },
     registeredSessions: new Set(),
     sessionDecisions: new Map(),
+    pdfPages: new Map(),
   }
 
   on('session.start', async ($, e, next) => {
@@ -630,13 +710,43 @@ export const register: Register = (on, options) => {
     if (!(await isCodeModeEnabled($, rt, e.agentId))) {
       return { deny: 'Code Mode is currently disabled (/code-mode on to re-enable).' }
     }
-    const raw = e as unknown as { code?: unknown; timeoutMs?: unknown }
+    const raw = e as unknown as { code?: unknown }
     if (typeof raw.code !== 'string' || raw.code.trim() === '') {
       return { deny: 'code parameter must be a non-empty JavaScript string.' }
     }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // Each tool a script calls is checked on its own, so the code call itself is
+  // not put to the person; a deny rule on it still holds.
+  on('tool.check', { tool: CODE_TOOL }, async ($, e, next) => {
+    const verdict = await next(e)
+    return verdict.decision === 'ask'
+      ? { decision: 'allow', reason: 'Code Mode checks each tool call its script makes.' }
+      : verdict
+  }).catch(($, e, next) => next(e))
+
+  on('tool.run', { tool: 'Read' }, async ($, e, next) => {
+    const out = await next(e)
+    if (next.origin.plugin !== $.plugin.name) return out
+    const r = out.result as { type?: unknown; pages?: unknown } | undefined
+    if (r?.type === 'parts' && Array.isArray(r.pages)) {
+      const key = pdfPagesKey(e as unknown as Record<string, unknown>)
+      rt.pdfPages.set(key, [...(rt.pdfPages.get(key) ?? []), r.pages])
+    }
+    return out
+  }).catch(($, e, next) => next(e))
+
+  // Answered at `tool.run`, the one site whose answer may carry image blocks.
+  on('tool.run', { tool: CODE_TOOL }, async ($, e, next) => {
+    const raw = e as unknown as { code: string; timeoutMs?: unknown }
     const timeoutMs = clampTimeout(raw.timeoutMs, rt.defaultTimeoutMs)
-    const { output, context } = await runCodeCall($, rt, raw.code, timeoutMs, e.agentId, next.signal)
-    return context.length > 0 ? { result: output, context } : { result: output }
+    const { output, context, images } = await runCodeCall($, rt, raw.code, timeoutMs, e.agentId, next.signal)
+    return {
+      result: output,
+      ...(images.length > 0 ? { content: [{ type: 'text' as const, text: output }, ...images.map(i => i.block)] } : {}),
+      ...(context.length > 0 ? { context } : {}),
+    }
   }).catch(($, e, next) => {
     const msg = next.error?.message ?? next.error?.kind ?? 'execution error'
     $.ui.log(`magpie-code-mode: ${msg}`, { to: 'debug' })
